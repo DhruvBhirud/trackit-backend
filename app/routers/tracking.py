@@ -31,6 +31,7 @@ from app.schemas import (
     WatchlistAddIn,
     WatchlistItemOut,
     WatchMovieIn,
+    WatchSeasonIn,
     build_paginated,
 )
 from app.services.tracking_service import (
@@ -153,6 +154,7 @@ async def unwatch_episode(
 @router.post("/seasons/{season_id}/watch")
 async def watch_season(
     season_id: int,
+    body: WatchSeasonIn | None = None,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, int | float | str]:
@@ -171,12 +173,18 @@ async def watch_season(
         for ep in sorted(season.episodes, key=lambda e: e.episode_number)
         if ep.air_date is None or ep.air_date <= today
     ]
-    unwatched_eps = await _filter_unwatched_episodes(db, user.id, eligible_eps)
+    watched_at = body.watched_at if body else None
+    is_rewatch = bool(body and body.rewatch)
+    target_eps = (
+        eligible_eps
+        if is_rewatch
+        else await _filter_unwatched_episodes(db, user.id, eligible_eps)
+    )
 
     svc = HistoryService(db, user.id)
-    if unwatched_eps:
+    if target_eps:
         await svc.add_episodes_bulk(
-            [(ep, None) for ep in unwatched_eps],
+            [(ep, watched_at) for ep in target_eps],
             recompute_show_ids={season.show_id},
         )
     else:
@@ -192,7 +200,7 @@ async def watch_season(
     ).scalar_one()
     await db.commit()
     return {
-        "added": len(unwatched_eps),
+        "added": len(target_eps),
         "show_id": season.show_id,
         "progress_percent": progress.progress_percent,
         "status": progress.status,
@@ -411,6 +419,7 @@ async def get_show_progress(
             else None
         ),
         watched_episode_ids=detail["watched_episode_ids"],
+        episode_plays=detail["episode_plays"],
         watchlist_id=watchlist_id,
         rating=rating_val,
     )

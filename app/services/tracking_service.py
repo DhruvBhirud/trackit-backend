@@ -349,6 +349,7 @@ class HistoryService:
             select(
                 WatchHistory.episode_id,
                 func.max(WatchHistory.watched_at).label("last_watched_at"),
+                func.count(WatchHistory.id).label("plays"),
             )
             .join(Episode, WatchHistory.episode_id == Episode.id)
             .where(
@@ -358,10 +359,16 @@ class HistoryService:
             )
             .group_by(WatchHistory.episode_id)
         )
+        hist_rows = hist_res.all()
         watched_map: dict[int, datetime] = {
             row.episode_id: ensure_utc(row.last_watched_at)
-            for row in hist_res.all()
+            for row in hist_rows
             if row.episode_id is not None and row.last_watched_at is not None
+        }
+        plays_map: dict[int, int] = {
+            int(row.episode_id): int(row.plays)
+            for row in hist_rows
+            if row.episode_id is not None
         }
 
         prog_res = await self.db.execute(
@@ -432,6 +439,7 @@ class HistoryService:
             "next_episode": next_episode,
             "last_episode": last_episode,
             "watched_episode_ids": list(watched_map.keys()),
+            "episode_plays": plays_map,
         }
 
 

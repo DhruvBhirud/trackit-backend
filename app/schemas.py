@@ -202,6 +202,7 @@ class ShowProgressOut(BaseModel):
     last_watched_at: datetime | None
     next_episode: EpisodeOut | None = None
     watched_episode_ids: list[int] = []
+    episode_plays: dict[int, int] = {}
     watchlist_id: int | None = None
     rating: int | None = None
 
@@ -222,6 +223,11 @@ class WatchEpisodeIn(BaseModel):
     watched_at: datetime | None = None
     mark_previous_in_season: bool = False
     mark_previous_seasons: bool = False
+
+
+class WatchSeasonIn(BaseModel):
+    watched_at: datetime | None = None
+    rewatch: bool = False
 
 
 class WatchMovieIn(BaseModel):

@@ -299,3 +299,19 @@ async def test_episode_watch_catchup_options(client: AsyncClient) -> None:
     assert w_all.status_code == 200
     assert w_all.json()["added"] == 2  # S1E2 + S2E2 (S1E1 and S2E1 skipped cleanly)
     assert w_all.json()["progress_percent"] == 100.0
+
+    # Per-season rewatch adds another play for every episode in Season 1
+    rewatch_s1 = await client.post(
+        f"/api/v1/tracking/seasons/{s1['id']}/watch",
+        headers=headers,
+        json={"rewatch": True},
+    )
+    assert rewatch_s1.status_code == 200
+    assert rewatch_s1.json()["added"] == 2
+
+    prog = (
+        await client.get(f"/api/v1/tracking/shows/{show['id']}/progress", headers=headers)
+    ).json()
+    assert prog["episode_plays"][str(s1["episodes"][0]["id"])] == 2
+    assert prog["episode_plays"][str(s1["episodes"][1]["id"])] == 2
+    assert prog["episode_plays"][str(s2["episodes"][0]["id"])] == 1
