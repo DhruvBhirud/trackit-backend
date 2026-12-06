@@ -258,3 +258,58 @@ class WatchProvidersOut(BaseModel):
     ads: list[WatchProviderItemOut] = []
     rent: list[WatchProviderItemOut] = []
     buy: list[WatchProviderItemOut] = []
+
+
+class CommunityUserSummaryOut(BaseModel):
+    id: int
+    username: str
+    display_name: str
+    created_at: datetime
+    followers_count: int = 0
+    following_count: int = 0
+    is_following: bool = False
+    follows_you: bool = False
+    movies_watched: int = 0
+    episodes_watched: int = 0
+    shows_watching: int = 0
+    shows_completed: int = 0
+    watchlist_count: int = 0
+
+
+class FollowStatusOut(BaseModel):
+    username: str
+    following: bool
+    followers_count: int
+    following_count: int
+
+
+class PublicUserShowOut(BaseModel):
+    show: ShowOut
+    episodes_watched: int
+    aired_episodes: int
+    progress_percent: float
+    status: str
+    last_watched_at: datetime | None
+    rating: int | None = None
+
+
+class PublicUserMovieOut(BaseModel):
+    movie: MovieOut
+    plays: int
+    last_watched_at: datetime
+    rating: int | None = None
+
+
+class CommunityActorOut(BaseModel):
+    id: int
+    username: str
+    display_name: str
+
+
+class CommunityFeedItemOut(BaseModel):
+    activity_type: str  # watched_movie | watched_episode | want_to_watch_movie | want_to_watch_show
+    timestamp: datetime
+    user: CommunityActorOut
+    movie: MovieOut | None = None
+    show: ShowOut | None = None
+    episode: EpisodeOut | None = None
