@@ -187,3 +187,26 @@ async def test_catalog_import_and_watch_tracking(client: AsyncClient) -> None:
     assert s_data["episodes_watched"] == 3  # includes rewatch play
     assert s_data["shows_completed"] == 1
     assert s_data["ratings_count"] == 1
+
+    # Watch providers (Where to Watch) via TMDB
+    show_wp_us = await client.get(
+        f"/api/v1/catalog/shows/{show['id']}/watch-providers?region=us"
+    )
+    assert show_wp_us.status_code == 200
+    wp_us = show_wp_us.json()
+    assert wp_us["region"] == "US"
+    assert wp_us["available_regions"] == ["IN", "US"]
+    assert wp_us["flatrate"][0]["provider_name"] == "Max"
+    assert wp_us["buy"][0]["provider_name"] == "Apple TV"
+
+    show_wp_in = await client.get(
+        f"/api/v1/catalog/shows/{show['id']}/watch-providers?region=IN"
+    )
+    assert show_wp_in.status_code == 200
+    assert show_wp_in.json()["flatrate"][0]["provider_name"] == "JioHotstar"
+
+    movie_wp = await client.get(
+        f"/api/v1/catalog/movies/{movie['id']}/watch-providers?region=US"
+    )
+    assert movie_wp.status_code == 200
+    assert movie_wp.json()["rent"][0]["provider_name"] == "Amazon Video"

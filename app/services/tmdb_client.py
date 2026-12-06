@@ -74,3 +74,6 @@ class TMDBClient:
 
     async def popular(self, media_type: str, page: int = 1) -> dict[str, Any]:
         return await self._get(f"/{media_type}/popular", {"page": page})
+
+    async def get_watch_providers(self, media_type: str, tmdb_id: int) -> dict[str, Any]:
+        return await self._get(f"/{media_type}/{tmdb_id}/watch/providers")

@@ -218,6 +218,62 @@ class MockTMDBClient(TMDBClient):
     async def popular(self, media_type: str, page: int = 1) -> dict[str, Any]:
         return await self.trending(media_type, page=page)
 
+    async def get_watch_providers(self, media_type: str, tmdb_id: int) -> dict[str, Any]:
+        if media_type == "tv" and tmdb_id == 1399:
+            return {
+                "id": 1399,
+                "results": {
+                    "IN": {
+                        "link": "https://www.themoviedb.org/tv/1399/watch?locale=IN",
+                        "flatrate": [
+                            {
+                                "logo_path": "/jio.jpg",
+                                "provider_id": 2336,
+                                "provider_name": "JioHotstar",
+                                "display_priority": 1,
+                            }
+                        ],
+                    },
+                    "US": {
+                        "link": "https://www.themoviedb.org/tv/1399/watch?locale=US",
+                        "flatrate": [
+                            {
+                                "logo_path": "/max.jpg",
+                                "provider_id": 1899,
+                                "provider_name": "Max",
+                                "display_priority": 0,
+                            }
+                        ],
+                        "buy": [
+                            {
+                                "logo_path": "/apple.jpg",
+                                "provider_id": 2,
+                                "provider_name": "Apple TV",
+                                "display_priority": 4,
+                            }
+                        ],
+                    },
+                },
+            }
+        if media_type == "movie" and tmdb_id == 278:
+            return {
+                "id": 278,
+                "results": {
+                    "US": {
+                        "link": "https://www.themoviedb.org/movie/278/watch?locale=US",
+                        "rent": [
+                            {
+                                "logo_path": "/amazon.jpg",
+                                "provider_id": 10,
+                                "provider_name": "Amazon Video",
+                                "display_priority": 1,
+                            }
+                        ],
+                    }
+                },
+            }
+        return {"id": tmdb_id, "results": {}}
+
 
 @pytest_asyncio.fixture
 async def db_session() -> AsyncGenerator[AsyncSession, None]:

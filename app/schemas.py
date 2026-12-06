@@ -236,3 +236,23 @@ class UserStatsOut(BaseModel):
     total_watch_minutes: int
     ratings_count: int
     watchlist_count: int
+
+
+class WatchProviderItemOut(BaseModel):
+    provider_id: int
+    provider_name: str
+    logo_path: str = ""
+    display_priority: int = 0
+
+
+class WatchProvidersOut(BaseModel):
+    tmdb_id: int
+    media_type: str  # "movie" | "tv"
+    region: str
+    link: str | None = None
+    available_regions: list[str] = []
+    flatrate: list[WatchProviderItemOut] = []
+    free: list[WatchProviderItemOut] = []
+    ads: list[WatchProviderItemOut] = []
+    rent: list[WatchProviderItemOut] = []
+    buy: list[WatchProviderItemOut] = []

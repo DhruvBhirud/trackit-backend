@@ -14,6 +14,8 @@ from app.schemas import (
     PaginatedOut,
     SearchResultItem,
     ShowDetailOut,
+    WatchProviderItemOut,
+    WatchProvidersOut,
     build_paginated,
 )
 from app.services.catalog_service import get_or_import_movie, get_or_import_show
@@ -331,3 +333,93 @@ async def get_show(show_id: int, db: AsyncSession = Depends(get_db)) -> ShowDeta
     if show is None:
         raise HTTPException(status_code=404, detail="Show not found")
     return ShowDetailOut.model_validate(show)
+
+
+def _parse_provider_bucket(rows: Any) -> list[WatchProviderItemOut]:
+    if not isinstance(rows, list):
+        return []
+    parsed = [
+        WatchProviderItemOut(
+            provider_id=int(item["provider_id"]),
+            provider_name=str(item.get("provider_name") or ""),
+            logo_path=str(item.get("logo_path") or ""),
+            display_priority=int(item.get("display_priority") or 0),
+        )
+        for item in rows
+        if isinstance(item, dict) and item.get("provider_id") is not None
+    ]
+    parsed.sort(key=lambda p: (p.display_priority, p.provider_name))
+    return parsed
+
+
+async def _fetch_watch_providers(
+    tmdb: TMDBClient, media_type: str, tmdb_id: int, region: str
+) -> WatchProvidersOut:
+    region_code = region.upper()
+    if not tmdb.is_configured:
+        return WatchProvidersOut(tmdb_id=tmdb_id, media_type=media_type, region=region_code)
+    try:
+        raw = await tmdb.get_watch_providers(media_type, tmdb_id)
+    except TMDBNotConfiguredError:
+        return WatchProvidersOut(tmdb_id=tmdb_id, media_type=media_type, region=region_code)
+    except TMDBError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    results = raw.get("results") or {}
+    available_regions = sorted(
+        code for code in results.keys() if isinstance(code, str) and len(code) == 2
+    )
+    region_data = results.get(region_code) or {}
+
+    return WatchProvidersOut(
+        tmdb_id=tmdb_id,
+        media_type=media_type,
+        region=region_code,
+        link=region_data.get("link"),
+        available_regions=available_regions,
+        flatrate=_parse_provider_bucket(region_data.get("flatrate")),
+        free=_parse_provider_bucket(region_data.get("free")),
+        ads=_parse_provider_bucket(region_data.get("ads")),
+        rent=_parse_provider_bucket(region_data.get("rent")),
+        buy=_parse_provider_bucket(region_data.get("buy")),
+    )
+
+
+@router.get("/movies/{movie_id}/watch-providers", response_model=WatchProvidersOut)
+async def get_movie_watch_providers(
+    movie_id: int,
+    region: str = Query(default="US", min_length=2, max_length=2, pattern=r"^[A-Za-z]{2}$"),
+    db: AsyncSession = Depends(get_db),
+    tmdb: TMDBClient = Depends(get_tmdb_client),
+) -> WatchProvidersOut:
+    res = await db.execute(select(Movie.tmdb_id).where(Movie.id == movie_id))
+    tmdb_id = res.scalar_one_or_none()
+    if tmdb_id is None:
+        raise HTTPException(status_code=404, detail="Movie not found")
+    return await _fetch_watch_providers(tmdb, "movie", int(tmdb_id), region)
+
+
+@router.get("/shows/{show_id}/watch-providers", response_model=WatchProvidersOut)
+async def get_show_watch_providers(
+    show_id: int,
+    region: str = Query(default="US", min_length=2, max_length=2, pattern=r"^[A-Za-z]{2}$"),
+    db: AsyncSession = Depends(get_db),
+    tmdb: TMDBClient = Depends(get_tmdb_client),
+) -> WatchProvidersOut:
+    res = await db.execute(select(Show.tmdb_id).where(Show.id == show_id))
+    tmdb_id = res.scalar_one_or_none()
+    if tmdb_id is None:
+        raise HTTPException(status_code=404, detail="Show not found")
+    return await _fetch_watch_providers(tmdb, "tv", int(tmdb_id), region)
+
+
+@router.get("/tmdb/{media_type}/{tmdb_id}/watch-providers", response_model=WatchProvidersOut)
+async def get_tmdb_watch_providers(
+    media_type: str,
+    tmdb_id: int,
+    region: str = Query(default="US", min_length=2, max_length=2, pattern=r"^[A-Za-z]{2}$"),
+    tmdb: TMDBClient = Depends(get_tmdb_client),
+) -> WatchProvidersOut:
+    if media_type not in ("movie", "tv"):
+        raise HTTPException(status_code=400, detail="media_type must be 'movie' or 'tv'")
+    return await _fetch_watch_providers(tmdb, media_type, tmdb_id, region)
