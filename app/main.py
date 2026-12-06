@@ -31,7 +31,7 @@ from app.compat.routers import (
 )
 from app.config import get_settings
 from app.database import close_connections
-from app.routers import auth, catalog, stats, tracking
+from app.routers import auth, backup, catalog, stats, tracking
 
 settings = get_settings()
 
@@ -76,6 +76,7 @@ async def health() -> dict[str, str]:
 
 # First-party application API (/api/v1/*)
 app.include_router(auth.router)
+app.include_router(backup.router)
 app.include_router(catalog.router)
 app.include_router(tracking.router)
 app.include_router(stats.router)

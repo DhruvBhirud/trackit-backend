@@ -8,7 +8,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.compat.routers import scrobble as scrobble_router
 from app.database import get_db
-from app.deps import get_tmdb_client
+from app.deps import get_session_factory, get_tmdb_client
 from app.main import app
 from app.models import Base
 from app.services.tmdb_client import TMDBClient, TMDBError
@@ -79,6 +79,17 @@ class MockTMDBClient(TMDBClient):
                 "runtime": 142,
                 "release_date": "1994-09-23",
                 "external_ids": {"imdb_id": "tt0111161", "tvdb_id": None},
+            }
+        if tmdb_id == 766:
+            return {
+                "id": 766,
+                "title": "Evil Dead II",
+                "overview": "Ash Williams returns to the cabin.",
+                "poster_path": "/evildead2.jpg",
+                "backdrop_path": "",
+                "runtime": 84,
+                "release_date": "1987-03-13",
+                "external_ids": {"imdb_id": "tt0092991", "tvdb_id": 3552},
             }
         raise TMDBError("Not found")
 
@@ -156,7 +167,11 @@ class MockTMDBClient(TMDBClient):
     ) -> dict[str, Any]:
         if external_id == "tt0111161" and external_source == "imdb_id":
             return {"movie_results": [{"id": 278}], "tv_results": [], "tv_episode_results": []}
+        if external_id == "tt0092991" and external_source == "imdb_id":
+            return {"movie_results": [{"id": 766}], "tv_results": [], "tv_episode_results": []}
         if external_id == "tt0944947" and external_source == "imdb_id":
+            return {"movie_results": [], "tv_results": [{"id": 1399}], "tv_episode_results": []}
+        if str(external_id) == "121361" and external_source == "tvdb_id":
             return {"movie_results": [], "tv_results": [{"id": 1399}], "tv_episode_results": []}
         if str(external_id) == "3254641" and external_source == "tvdb_id":
             return {
@@ -212,6 +227,7 @@ async def db_session() -> AsyncGenerator[AsyncSession, None]:
         await conn.run_sync(Base.metadata.create_all)
 
     session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    app.state._test_session_factory = session_factory
     async with session_factory() as session:
         yield session
 
@@ -228,6 +244,7 @@ async def client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
 
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_tmdb_client] = lambda: MockTMDBClient()
+    app.dependency_overrides[get_session_factory] = lambda: app.state._test_session_factory
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         yield ac

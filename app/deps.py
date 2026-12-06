@@ -1,9 +1,9 @@
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.database import get_db
+from app.database import async_session_factory, get_db
 from app.models import User
 from app.services.auth_service import decode_access_token
 from app.services.tmdb_client import TMDBClient
@@ -13,6 +13,10 @@ bearer_scheme = HTTPBearer(auto_error=False)
 
 def get_tmdb_client() -> TMDBClient:
     return TMDBClient()
+
+
+def get_session_factory() -> async_sessionmaker[AsyncSession]:
+    return async_session_factory
 
 
 async def get_current_user(
