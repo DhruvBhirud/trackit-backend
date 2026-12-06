@@ -183,6 +183,18 @@ class MockTMDBClient(TMDBClient):
                     }
                 ]
             }
+        if media_type == "tv":
+            return {
+                "results": [
+                    {
+                        "id": 1399,
+                        "name": "Game of Thrones",
+                        "first_air_date": "2011-04-17",
+                        "overview": "Seven noble families...",
+                        "poster_path": "/got.jpg",
+                    }
+                ]
+            }
         return {"results": []}
 
     async def popular(self, media_type: str, page: int = 1) -> dict[str, Any]:
