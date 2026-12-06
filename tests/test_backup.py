@@ -121,4 +121,4 @@ async def test_json_backup_export_and_restore(client: AsyncClient) -> None:
 
     mm = await client.get("/api/v1/tracking/my-movies", headers=h2)
     assert mm.status_code == 200
-    assert mm.json()[0]["rating"] == 9
+    assert mm.json()["items"][0]["rating"] == 9

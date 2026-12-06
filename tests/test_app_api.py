@@ -55,7 +55,8 @@ async def test_auth_and_oauth_apps(client: AsyncClient) -> None:
 
     list_resp = await client.get("/api/v1/auth/oauth-apps", headers=headers)
     assert list_resp.status_code == 200
-    assert len(list_resp.json()) == 1
+    assert list_resp.json()["total"] == 1
+    assert len(list_resp.json()["items"]) == 1
 
 
 async def test_catalog_import_and_watch_tracking(client: AsyncClient) -> None:
@@ -63,9 +64,13 @@ async def test_catalog_import_and_watch_tracking(client: AsyncClient) -> None:
     headers = {"Authorization": f"Bearer {token}"}
 
     # Search TMDB mock
-    search_resp = await client.get("/api/v1/catalog/search?q=game")
+    search_resp = await client.get("/api/v1/catalog/search?q=game&page=1&limit=1")
     assert search_resp.status_code == 200
-    assert len(search_resp.json()) == 2
+    s_page1 = search_resp.json()
+    assert s_page1["total"] == 2
+    assert s_page1["pages"] == 2
+    assert s_page1["has_next"] is True
+    assert len(s_page1["items"]) == 1
 
     # Import show & movie
     show_resp = await client.post("/api/v1/catalog/shows/1399/import", headers=headers)
@@ -127,29 +132,45 @@ async def test_catalog_import_and_watch_tracking(client: AsyncClient) -> None:
     mw = await client.post(f"/api/v1/tracking/movies/{movie['id']}/watch", headers=headers)
     assert mw.status_code == 200
 
-    my_movies = await client.get("/api/v1/tracking/my-movies", headers=headers)
+    my_shows = await client.get(
+        "/api/v1/tracking/my-shows?page=1&limit=12&status=completed&q=game", headers=headers
+    )
+    assert my_shows.status_code == 200
+    ms_data = my_shows.json()
+    assert ms_data["total"] == 1
+    assert ms_data["items"][0]["progress"]["progress_percent"] == 100.0
+
+    prog_resp = await client.get(
+        f"/api/v1/tracking/shows/{show['id']}/progress", headers=headers
+    )
+    assert prog_resp.status_code == 200
+    assert set(prog_resp.json()["watched_episode_ids"]) == {ep1["id"], ep2["id"]}
+
+    my_movies = await client.get(
+        "/api/v1/tracking/my-movies?page=1&limit=12&q=shaw", headers=headers
+    )
     assert my_movies.status_code == 200
     mm_data = my_movies.json()
-    assert len(mm_data) == 1
-    assert mm_data[0]["plays"] == 1
-    assert mm_data[0]["rating"] == 10
-    assert mm_data[0]["movie"]["title"] == "The Shawshank Redemption"
+    assert mm_data["total"] == 1
+    assert mm_data["items"][0]["plays"] == 1
+    assert mm_data["items"][0]["rating"] == 10
+    assert mm_data["items"][0]["movie"]["title"] == "The Shawshank Redemption"
 
     disc = await client.get("/api/v1/catalog/discover?media_type=movie&category=trending")
     assert disc.status_code == 200
-    assert disc.json()[0]["local_id"] == movie["id"]
+    assert disc.json()["items"][0]["local_id"] == movie["id"]
 
     disc_tv = await client.get("/api/v1/catalog/discover?media_type=tv&category=trending")
     assert disc_tv.status_code == 200
-    assert disc_tv.json()[0]["local_id"] == show["id"]
+    assert disc_tv.json()["items"][0]["local_id"] == show["id"]
 
     disc_all = await client.get("/api/v1/catalog/discover?media_type=all&category=trending")
     assert disc_all.status_code == 200
-    assert {item["media_type"] for item in disc_all.json()} == {"movie", "tv"}
+    assert {item["media_type"] for item in disc_all.json()["items"]} == {"movie", "tv"}
 
     wl_list = await client.get("/api/v1/tracking/watchlist", headers=headers)
     assert wl_list.status_code == 200
-    assert len(wl_list.json()) == 0
+    assert wl_list.json()["total"] == 0
 
     stats = await client.get("/api/v1/stats/me", headers=headers)
     assert stats.status_code == 200

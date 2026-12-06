@@ -407,7 +407,51 @@ class HistoryService:
             "hidden_seasons": [],
             "next_episode": next_episode,
             "last_episode": last_episode,
+            "watched_episode_ids": list(watched_map.keys()),
         }
+
+
+async def get_next_episodes_for_shows(
+    db: AsyncSession, user_id: int, show_ids: list[int]
+) -> dict[int, Episode | None]:
+    """Batch-fetch the next unwatched aired episode for a page of shows in 2 queries."""
+    if not show_ids:
+        return {}
+    today = date.today()
+    ep_res = await db.execute(
+        select(Episode)
+        .where(
+            Episode.show_id.in_(show_ids),
+            Episode.season_number > 0,
+            Episode.air_date.is_not(None),
+            Episode.air_date <= today,
+        )
+        .order_by(Episode.show_id.asc(), Episode.season_number.asc(), Episode.episode_number.asc())
+    )
+    episodes = list(ep_res.scalars().all())
+    if not episodes:
+        return {sid: None for sid in show_ids}
+
+    watched_ids = set(
+        (
+            await db.execute(
+                select(WatchHistory.episode_id)
+                .where(
+                    WatchHistory.user_id == user_id,
+                    WatchHistory.item_type == "episode",
+                    WatchHistory.episode_id.in_([e.id for e in episodes]),
+                )
+                .distinct()
+            )
+        )
+        .scalars()
+        .all()
+    )
+    next_by_show: dict[int, Episode | None] = {sid: None for sid in show_ids}
+    for ep in episodes:
+        if next_by_show.get(ep.show_id) is None and ep.id not in watched_ids:
+            next_by_show[ep.show_id] = ep
+    return next_by_show
 
 
 async def compute_user_stats(db: AsyncSession, user_id: int) -> dict[str, int]:

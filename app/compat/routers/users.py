@@ -102,12 +102,17 @@ async def get_user_history(
 @router.get("/{target_id}/watched/shows")
 async def get_user_watched_shows(
     target_id: str,
+    response: Response,
     extended: str | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=50, ge=1, le=200),
     current: User | None = Depends(trakt_optional_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
     target = await _resolve_target_user(db, target_id, current)
-    return await watched_shows(extended=extended, user=target, db=db)
+    return await watched_shows(
+        response=response, extended=extended, page=page, limit=limit, user=target, db=db
+    )
 
 
 @router.get("/{target_id}/watchlist")

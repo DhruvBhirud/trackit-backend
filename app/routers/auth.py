@@ -1,6 +1,6 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -11,9 +11,11 @@ from app.schemas import (
     OAuthClientCreatedOut,
     OAuthClientCreateIn,
     OAuthClientOut,
+    PaginatedOut,
     UserLoginIn,
     UserOut,
     UserRegisterIn,
+    build_paginated,
 )
 from app.services.auth_service import (
     authenticate_user,
@@ -82,16 +84,30 @@ async def me(user: User = Depends(get_current_user)) -> UserOut:
     return UserOut.model_validate(user)
 
 
-@router.get("/oauth-apps", response_model=list[OAuthClientOut])
+@router.get("/oauth-apps", response_model=PaginatedOut[OAuthClientOut])
 async def list_oauth_apps(
-    user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
-) -> list[OAuthClientOut]:
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=20, ge=1, le=100),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> PaginatedOut[OAuthClientOut]:
+    total = int(
+        (
+            await db.execute(
+                select(func.count(OAuthClient.id)).where(OAuthClient.user_id == user.id)
+            )
+        ).scalar_one()
+        or 0
+    )
     res = await db.execute(
         select(OAuthClient)
         .where(OAuthClient.user_id == user.id)
         .order_by(OAuthClient.created_at.desc())
+        .offset((page - 1) * limit)
+        .limit(limit)
     )
-    return [OAuthClientOut.model_validate(c) for c in res.scalars().all()]
+    items = [OAuthClientOut.model_validate(c) for c in res.scalars().all()]
+    return build_paginated(items, total=total, page=page, limit=limit)
 
 
 @router.post(

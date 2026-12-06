@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -22,6 +22,7 @@ from app.schemas import (
     MovieOut,
     MyMovieItemOut,
     MyShowItemOut,
+    PaginatedOut,
     RatingIn,
     RatingOut,
     ShowOut,
@@ -30,8 +31,13 @@ from app.schemas import (
     WatchlistAddIn,
     WatchlistItemOut,
     WatchMovieIn,
+    build_paginated,
 )
-from app.services.tracking_service import HistoryService, touch_activity
+from app.services.tracking_service import (
+    HistoryService,
+    get_next_episodes_for_shows,
+    touch_activity,
+)
 
 router = APIRouter(prefix="/api/v1/tracking", tags=["tracking"])
 
@@ -147,29 +153,46 @@ async def unwatch_movie(
     return {"removed": removed}
 
 
-@router.get("/my-movies", response_model=list[MyMovieItemOut])
+@router.get("/my-movies", response_model=PaginatedOut[MyMovieItemOut])
 async def get_my_movies(
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=24, ge=1, le=100),
+    q: str | None = Query(default=None, max_length=120),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> list[MyMovieItemOut]:
-    res = await db.execute(
+) -> PaginatedOut[MyMovieItemOut]:
+    base_where = [
+        WatchHistory.user_id == user.id,
+        WatchHistory.item_type == "movie",
+        WatchHistory.movie_id.is_not(None),
+    ]
+    count_stmt = select(func.count(func.distinct(WatchHistory.movie_id))).where(*base_where)
+    grouped_stmt = (
         select(
             WatchHistory.movie_id,
             func.count(WatchHistory.id).label("plays"),
             func.max(WatchHistory.watched_at).label("last_watched_at"),
         )
-        .where(
-            WatchHistory.user_id == user.id,
-            WatchHistory.item_type == "movie",
-            WatchHistory.movie_id.is_not(None),
-        )
+        .where(*base_where)
         .group_by(WatchHistory.movie_id)
         .order_by(func.max(WatchHistory.watched_at).desc())
     )
-    rows = res.all()
+    if q and q.strip():
+        like_q = f"%{q.strip()}%"
+        count_stmt = count_stmt.join(Movie, WatchHistory.movie_id == Movie.id).where(
+            Movie.title.ilike(like_q)
+        )
+        grouped_stmt = grouped_stmt.join(Movie, WatchHistory.movie_id == Movie.id).where(
+            Movie.title.ilike(like_q)
+        )
+
+    total = int((await db.execute(count_stmt)).scalar_one() or 0)
+    rows = (
+        await db.execute(grouped_stmt.offset((page - 1) * limit).limit(limit))
+    ).all()
     movie_ids = [r.movie_id for r in rows if r.movie_id is not None]
     if not movie_ids:
-        return []
+        return build_paginated([], total=total, page=page, limit=limit)
 
     m_res = await db.execute(select(Movie).where(Movie.id.in_(movie_ids)))
     movies_by_id = {m.id: m for m in m_res.scalars().all()}
@@ -183,12 +206,12 @@ async def get_my_movies(
     )
     ratings_by_id = {row.movie_id: row.rating for row in r_res.all()}
 
-    out: list[MyMovieItemOut] = []
+    items: list[MyMovieItemOut] = []
     for row in rows:
         movie = movies_by_id.get(row.movie_id)
         if movie is None:
             continue
-        out.append(
+        items.append(
             MyMovieItemOut(
                 movie=MovieOut.model_validate(movie),
                 plays=int(row.plays),
@@ -196,7 +219,7 @@ async def get_my_movies(
                 rating=ratings_by_id.get(movie.id),
             )
         )
-    return out
+    return build_paginated(items, total=total, page=page, limit=limit)
 
 
 @router.get("/shows/{show_id}/progress", response_model=ShowProgressOut)
@@ -235,6 +258,7 @@ async def get_show_progress(
             if detail["next_episode"] is not None
             else None
         ),
+        watched_episode_ids=detail["watched_episode_ids"],
     )
 
 
@@ -255,61 +279,115 @@ async def get_next_episode(
     return EpisodeOut.model_validate(ep) if ep is not None else None
 
 
-@router.get("/my-shows", response_model=list[MyShowItemOut])
+@router.get("/my-shows", response_model=PaginatedOut[MyShowItemOut])
 async def get_my_shows(
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=24, ge=1, le=100),
+    status_filter: str | None = Query(
+        default=None, alias="status", pattern=r"^(watching|completed|plan_to_watch)$"
+    ),
+    q: str | None = Query(default=None, max_length=120),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> list[MyShowItemOut]:
-    res = await db.execute(
+) -> PaginatedOut[MyShowItemOut]:
+    stmt = (
         select(UserShowProgress)
         .options(selectinload(UserShowProgress.show))
         .where(UserShowProgress.user_id == user.id)
-        .order_by(UserShowProgress.last_watched_at.desc().nulls_last())
     )
-    svc = HistoryService(db, user.id)
-    out: list[MyShowItemOut] = []
-    for prog in res.scalars().all():
+    count_stmt = select(func.count(UserShowProgress.id)).where(
+        UserShowProgress.user_id == user.id
+    )
+    if status_filter:
+        stmt = stmt.where(UserShowProgress.status == status_filter)
+        count_stmt = count_stmt.where(UserShowProgress.status == status_filter)
+    if q and q.strip():
+        like_q = f"%{q.strip()}%"
+        stmt = stmt.join(Show, UserShowProgress.show_id == Show.id).where(
+            Show.name.ilike(like_q)
+        )
+        count_stmt = count_stmt.join(Show, UserShowProgress.show_id == Show.id).where(
+            Show.name.ilike(like_q)
+        )
+
+    total = int((await db.execute(count_stmt)).scalar_one() or 0)
+    rows = list(
+        (
+            await db.execute(
+                stmt.order_by(
+                    UserShowProgress.last_watched_at.desc().nulls_last(),
+                    UserShowProgress.id.desc(),
+                )
+                .offset((page - 1) * limit)
+                .limit(limit)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    show_ids = [prog.show_id for prog in rows if prog.show is not None]
+    next_ep_map = await get_next_episodes_for_shows(db, user.id, show_ids)
+
+    items: list[MyShowItemOut] = []
+    for prog in rows:
         if prog.show is None:
             continue
-        detail = await svc.get_show_progress_detail(prog.show)
-        aired = detail["aired"]
-        completed = detail["completed"]
-        pct = round(min(100.0, (completed / aired) * 100.0), 2) if aired > 0 else 0.0
-        out.append(
+        next_ep = next_ep_map.get(prog.show.id)
+        items.append(
             MyShowItemOut(
                 show=ShowOut.model_validate(prog.show),
                 progress=ShowProgressOut(
                     show_id=prog.show.id,
-                    episodes_watched=completed,
-                    aired_episodes=aired,
+                    episodes_watched=prog.episodes_watched,
+                    aired_episodes=prog.aired_episodes,
                     total_episodes=prog.show.total_episodes,
-                    progress_percent=pct,
+                    progress_percent=prog.progress_percent,
                     status=prog.status,
-                    last_watched_at=detail["last_watched_at"],
+                    last_watched_at=prog.last_watched_at,
                     next_episode=(
-                        EpisodeOut.model_validate(detail["next_episode"])
-                        if detail["next_episode"] is not None
-                        else None
+                        EpisodeOut.model_validate(next_ep) if next_ep is not None else None
                     ),
                 ),
             )
         )
-    return out
+    return build_paginated(items, total=total, page=page, limit=limit)
 
 
-@router.get("/watchlist", response_model=list[WatchlistItemOut])
+@router.get("/watchlist", response_model=PaginatedOut[WatchlistItemOut])
 async def list_watchlist(
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=24, ge=1, le=100),
+    item_type: str | None = Query(
+        default=None, pattern=r"^(movie|show|season|episode)$"
+    ),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> list[WatchlistItemOut]:
-    res = await db.execute(
+) -> PaginatedOut[WatchlistItemOut]:
+    stmt = (
         select(WatchlistItem)
         .options(selectinload(WatchlistItem.movie), selectinload(WatchlistItem.show))
         .where(WatchlistItem.user_id == user.id)
-        .order_by(WatchlistItem.rank, WatchlistItem.listed_at.desc())
     )
-    items = list(res.scalars().all())
-    return [
+    count_stmt = select(func.count(WatchlistItem.id)).where(
+        WatchlistItem.user_id == user.id
+    )
+    if item_type:
+        stmt = stmt.where(WatchlistItem.item_type == item_type)
+        count_stmt = count_stmt.where(WatchlistItem.item_type == item_type)
+
+    total = int((await db.execute(count_stmt)).scalar_one() or 0)
+    rows = list(
+        (
+            await db.execute(
+                stmt.order_by(WatchlistItem.rank, WatchlistItem.listed_at.desc())
+                .offset((page - 1) * limit)
+                .limit(limit)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    items = [
         WatchlistItemOut(
             id=item.id,
             item_type=item.item_type,
@@ -319,8 +397,9 @@ async def list_watchlist(
             movie=MovieOut.model_validate(item.movie) if item.movie else None,
             show=ShowOut.model_validate(item.show) if item.show else None,
         )
-        for item in items
+        for item in rows
     ]
+    return build_paginated(items, total=total, page=page, limit=limit)
 
 
 @router.post("/watchlist", response_model=WatchlistItemOut, status_code=status.HTTP_201_CREATED)
@@ -401,17 +480,29 @@ async def remove_watchlist(
     await db.commit()
 
 
-@router.get("/ratings", response_model=list[RatingOut])
+@router.get("/ratings", response_model=PaginatedOut[RatingOut])
 async def list_ratings(
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=24, ge=1, le=100),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> list[RatingOut]:
+) -> PaginatedOut[RatingOut]:
+    total = int(
+        (
+            await db.execute(
+                select(func.count(Rating.id)).where(Rating.user_id == user.id)
+            )
+        ).scalar_one()
+        or 0
+    )
     res = await db.execute(
         select(Rating)
         .where(Rating.user_id == user.id)
         .order_by(Rating.rated_at.desc())
+        .offset((page - 1) * limit)
+        .limit(limit)
     )
-    return [
+    items = [
         RatingOut(
             id=r.id,
             item_type=r.item_type,
@@ -424,6 +515,7 @@ async def list_ratings(
         )
         for r in res.scalars().all()
     ]
+    return build_paginated(items, total=total, page=page, limit=limit)
 
 
 @router.post("/ratings", response_model=RatingOut)

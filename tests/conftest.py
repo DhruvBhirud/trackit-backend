@@ -24,6 +24,7 @@ class MockTMDBClient(TMDBClient):
 
     async def search_multi(self, query: str, page: int = 1) -> dict[str, Any]:
         return {
+            "total_results": 2,
             "results": [
                 {
                     "id": 1399,
@@ -41,11 +42,12 @@ class MockTMDBClient(TMDBClient):
                     "overview": "Framed in the 1940s...",
                     "poster_path": "/shawshank.jpg",
                 },
-            ]
+            ],
         }
 
     async def search_movies(self, query: str, page: int = 1) -> dict[str, Any]:
         return {
+            "total_results": 1,
             "results": [
                 {
                     "id": 278,
@@ -53,11 +55,12 @@ class MockTMDBClient(TMDBClient):
                     "release_date": "1994-09-23",
                     "popularity": 99.5,
                 }
-            ]
+            ],
         }
 
     async def search_shows(self, query: str, page: int = 1) -> dict[str, Any]:
         return {
+            "total_results": 1,
             "results": [
                 {
                     "id": 1399,
@@ -65,7 +68,7 @@ class MockTMDBClient(TMDBClient):
                     "first_air_date": "2011-04-17",
                     "popularity": 120.0,
                 }
-            ]
+            ],
         }
 
     async def get_movie(self, tmdb_id: int) -> dict[str, Any]:

@@ -1,6 +1,30 @@
+import math
 from datetime import date, datetime
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
+
+
+class PaginatedOut[T](BaseModel):
+    items: list[T]
+    total: int
+    page: int
+    limit: int
+    pages: int
+    has_next: bool
+    has_prev: bool
+
+
+def build_paginated[T](items: list[T], *, total: int, page: int, limit: int) -> PaginatedOut[T]:
+    pages = math.ceil(total / limit) if total > 0 else 0
+    return PaginatedOut[T](
+        items=items,
+        total=total,
+        page=page,
+        limit=limit,
+        pages=pages,
+        has_next=page < pages,
+        has_prev=page > 1 and pages > 0,
+    )
 
 
 class UserRegisterIn(BaseModel):
@@ -135,6 +159,7 @@ class ShowProgressOut(BaseModel):
     status: str
     last_watched_at: datetime | None
     next_episode: EpisodeOut | None = None
+    watched_episode_ids: list[int] = []
 
 
 class MyShowItemOut(BaseModel):

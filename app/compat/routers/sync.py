@@ -350,10 +350,23 @@ async def remove_history(
 
 @router.get("/watched/movies")
 async def watched_movies(
+    response: Response,
     extended: str | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=50, ge=1, le=200),
     user: User = Depends(trakt_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
+    total = int(
+        (
+            await db.execute(
+                select(func.count(func.distinct(WatchHistory.movie_id))).where(
+                    WatchHistory.user_id == user.id, WatchHistory.item_type == "movie"
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
     res = await db.execute(
         select(
             WatchHistory.movie_id,
@@ -362,10 +375,14 @@ async def watched_movies(
         )
         .where(WatchHistory.user_id == user.id, WatchHistory.item_type == "movie")
         .group_by(WatchHistory.movie_id)
+        .order_by(func.max(WatchHistory.watched_at).desc())
+        .offset((page - 1) * limit)
+        .limit(limit)
     )
     rows = res.all()
     movie_ids = [r.movie_id for r in rows if r.movie_id is not None]
     if not movie_ids:
+        set_pagination_headers(response, page, limit, total)
         return []
     m_res = await db.execute(select(Movie).where(Movie.id.in_(movie_ids)))
     movies_by_id = {m.id: m for m in m_res.scalars().all()}
@@ -382,15 +399,46 @@ async def watched_movies(
                 "movie": movie_to_trakt(movie, extended=extended),
             }
         )
+    set_pagination_headers(response, page, limit, total)
     return out
 
 
 @router.get("/watched/shows")
 async def watched_shows(
+    response: Response,
     extended: str | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=50, ge=1, le=200),
     user: User = Depends(trakt_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
+    total = int(
+        (
+            await db.execute(
+                select(func.count(func.distinct(Episode.show_id)))
+                .select_from(WatchHistory)
+                .join(Episode, WatchHistory.episode_id == Episode.id)
+                .where(WatchHistory.user_id == user.id, WatchHistory.item_type == "episode")
+            )
+        ).scalar_one()
+        or 0
+    )
+    paged_show_rows = (
+        await db.execute(
+            select(Episode.show_id)
+            .select_from(WatchHistory)
+            .join(Episode, WatchHistory.episode_id == Episode.id)
+            .where(WatchHistory.user_id == user.id, WatchHistory.item_type == "episode")
+            .group_by(Episode.show_id)
+            .order_by(func.max(WatchHistory.watched_at).desc())
+            .offset((page - 1) * limit)
+            .limit(limit)
+        )
+    ).scalars().all()
+    if not paged_show_rows:
+        set_pagination_headers(response, page, limit, total)
+        return []
+
     res = await db.execute(
         select(
             Episode.show_id,
@@ -401,14 +449,15 @@ async def watched_shows(
         )
         .select_from(WatchHistory)
         .join(Episode, WatchHistory.episode_id == Episode.id)
-        .where(WatchHistory.user_id == user.id, WatchHistory.item_type == "episode")
+        .where(
+            WatchHistory.user_id == user.id,
+            WatchHistory.item_type == "episode",
+            Episode.show_id.in_(list(paged_show_rows)),
+        )
         .group_by(Episode.show_id, Episode.season_number, Episode.episode_number)
     )
     rows = res.all()
-    if not rows:
-        return []
-    show_ids = list({r.show_id for r in rows})
-    s_res = await db.execute(select(Show).where(Show.id.in_(show_ids)))
+    s_res = await db.execute(select(Show).where(Show.id.in_(list(paged_show_rows))))
     shows_by_id = {s.id: s for s in s_res.scalars().all()}
 
     grouped: dict[int, dict[str, Any]] = {}
@@ -443,7 +492,10 @@ async def watched_shows(
         )
 
     out = []
-    for entry in grouped.values():
+    for sid in paged_show_rows:
+        entry = grouped.get(sid)
+        if entry is None:
+            continue
         seasons_map = entry.pop("_seasons")
         entry["last_watched_at"] = format_trakt_datetime(entry["last_watched_at"])
         entry["last_updated_at"] = format_trakt_datetime(entry["last_updated_at"])
@@ -455,6 +507,7 @@ async def watched_shows(
             for s_num, eps in sorted(seasons_map.items())
         ]
         out.append(entry)
+    set_pagination_headers(response, page, limit, total)
     return out
 
 
