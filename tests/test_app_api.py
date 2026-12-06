@@ -1,0 +1,152 @@
+from httpx import AsyncClient
+
+
+async def _register_and_login(client: AsyncClient) -> tuple[str, dict]:
+    resp = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "username": "dhruv",
+            "email": "dhruv@example.com",
+            "password": "StrongPassword123!",
+            "display_name": "Dhruv",
+        },
+    )
+    assert resp.status_code == 201
+    data = resp.json()
+    return data["access_token"], data["user"]
+
+
+async def test_health(client: AsyncClient) -> None:
+    resp = await client.get("/health")
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok"}
+
+
+async def test_auth_and_oauth_apps(client: AsyncClient) -> None:
+    token, user = await _register_and_login(client)
+    assert user["username"] == "dhruv"
+    headers = {"Authorization": f"Bearer {token}"}
+
+    me_resp = await client.get("/api/v1/auth/me", headers=headers)
+    assert me_resp.status_code == 200
+    assert me_resp.json()["email"] == "dhruv@example.com"
+
+    # Login again
+    login_resp = await client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "dhruv", "password": "StrongPassword123!"},
+    )
+    assert login_resp.status_code == 200
+
+    # Create OAuth app
+    app_resp = await client.post(
+        "/api/v1/auth/oauth-apps",
+        headers=headers,
+        json={
+            "name": "Kodi Scrobbler",
+            "description": "Living room media center",
+            "redirect_uris": ["urn:ietf:wg:oauth:2.0:oob"],
+        },
+    )
+    assert app_resp.status_code == 201
+    created_app = app_resp.json()
+    assert created_app["client_id"]
+    assert created_app["client_secret"]
+
+    list_resp = await client.get("/api/v1/auth/oauth-apps", headers=headers)
+    assert list_resp.status_code == 200
+    assert len(list_resp.json()) == 1
+
+
+async def test_catalog_import_and_watch_tracking(client: AsyncClient) -> None:
+    token, _ = await _register_and_login(client)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Search TMDB mock
+    search_resp = await client.get("/api/v1/catalog/search?q=game")
+    assert search_resp.status_code == 200
+    assert len(search_resp.json()) == 2
+
+    # Import show & movie
+    show_resp = await client.post("/api/v1/catalog/shows/1399/import", headers=headers)
+    assert show_resp.status_code == 200
+    show = show_resp.json()
+    assert show["imdb_id"] == "tt0944947"
+    assert show["tvdb_id"] == 121361
+    assert show["slug"] == "game-of-thrones"
+
+    # Season 1 has 2 aired episodes + 1 future unaired episode; Season 0 is specials
+    season1 = [s for s in show["seasons"] if s["tmdb_season_number"] == 1][0]
+    ep1 = season1["episodes"][0]
+    ep2 = season1["episodes"][1]
+
+    # Watch episode 1 twice (rewatch) -> progress must be 50% (1/2 aired), not 100%
+    w1 = await client.post(f"/api/v1/tracking/episodes/{ep1['id']}/watch", headers=headers)
+    assert w1.status_code == 200
+    assert w1.json()["progress_percent"] == 50.0
+
+    w1_rewatch = await client.post(
+        f"/api/v1/tracking/episodes/{ep1['id']}/watch", headers=headers
+    )
+    assert w1_rewatch.status_code == 200
+    assert w1_rewatch.json()["progress_percent"] == 50.0
+
+    # Next episode should be episode 2
+    next_resp = await client.get(
+        f"/api/v1/tracking/shows/{show['id']}/next-episode", headers=headers
+    )
+    assert next_resp.status_code == 200
+    assert next_resp.json()["episode_number"] == 2
+
+    # Watch episode 2 -> 100% completed (unaired episode 3 excluded from aired count)
+    w2 = await client.post(f"/api/v1/tracking/episodes/{ep2['id']}/watch", headers=headers)
+    assert w2.status_code == 200
+    assert w2.json()["progress_percent"] == 100.0
+    assert w2.json()["status"] == "completed"
+
+    # Movie import, watchlist, rating, stats
+    movie_resp = await client.post("/api/v1/catalog/movies/278/import", headers=headers)
+    assert movie_resp.status_code == 200
+    movie = movie_resp.json()
+
+    wl = await client.post(
+        "/api/v1/tracking/watchlist",
+        headers=headers,
+        json={"item_type": "movie", "item_id": movie["id"]},
+    )
+    assert wl.status_code == 201
+
+    rate = await client.post(
+        "/api/v1/tracking/ratings",
+        headers=headers,
+        json={"item_type": "movie", "item_id": movie["id"], "rating": 10},
+    )
+    assert rate.status_code == 200
+
+    # Watching the movie removes it from watchlist automatically
+    mw = await client.post(f"/api/v1/tracking/movies/{movie['id']}/watch", headers=headers)
+    assert mw.status_code == 200
+
+    my_movies = await client.get("/api/v1/tracking/my-movies", headers=headers)
+    assert my_movies.status_code == 200
+    mm_data = my_movies.json()
+    assert len(mm_data) == 1
+    assert mm_data[0]["plays"] == 1
+    assert mm_data[0]["rating"] == 10
+    assert mm_data[0]["movie"]["title"] == "The Shawshank Redemption"
+
+    disc = await client.get("/api/v1/catalog/discover?media_type=movie&category=trending")
+    assert disc.status_code == 200
+    assert disc.json()[0]["local_id"] == movie["id"]
+
+    wl_list = await client.get("/api/v1/tracking/watchlist", headers=headers)
+    assert wl_list.status_code == 200
+    assert len(wl_list.json()) == 0
+
+    stats = await client.get("/api/v1/stats/me", headers=headers)
+    assert stats.status_code == 200
+    s_data = stats.json()
+    assert s_data["movies_watched"] == 1
+    assert s_data["episodes_watched"] == 3  # includes rewatch play
+    assert s_data["shows_completed"] == 1
+    assert s_data["ratings_count"] == 1

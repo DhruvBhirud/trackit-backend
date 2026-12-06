@@ -1,0 +1,187 @@
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database import get_db
+from app.deps import get_current_user
+from app.models import OAuthClient, OAuthDeviceCode, User, utcnow
+from app.schemas import (
+    AuthTokenOut,
+    OAuthClientCreatedOut,
+    OAuthClientCreateIn,
+    OAuthClientOut,
+    UserLoginIn,
+    UserOut,
+    UserRegisterIn,
+)
+from app.services.auth_service import (
+    authenticate_user,
+    create_access_token,
+    create_oauth_client,
+    ensure_utc,
+    get_oauth_client,
+    issue_authorization_code,
+    register_user,
+)
+
+router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
+
+
+class OAuthConsentApproveIn(BaseModel):
+    client_id: str
+    redirect_uri: str
+    state: str | None = None
+    scope: str = "public"
+    approved: bool = True
+
+
+class DeviceActivateIn(BaseModel):
+    user_code: str
+    approved: bool = True
+
+
+@router.post("/register", response_model=AuthTokenOut, status_code=status.HTTP_201_CREATED)
+async def register(body: UserRegisterIn, db: AsyncSession = Depends(get_db)) -> AuthTokenOut:
+    existing = await db.execute(
+        select(User).where(
+            or_(User.username == body.username.strip(), User.email == body.email.strip().lower())
+        )
+    )
+    if existing.scalar_one_or_none() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Username or email already registered",
+        )
+    user = await register_user(
+        db,
+        username=body.username,
+        email=body.email,
+        password=body.password,
+        display_name=body.display_name,
+        timezone=body.timezone,
+    )
+    token = create_access_token(user.id)
+    return AuthTokenOut(access_token=token, user=UserOut.model_validate(user))
+
+
+@router.post("/login", response_model=AuthTokenOut)
+async def login(body: UserLoginIn, db: AsyncSession = Depends(get_db)) -> AuthTokenOut:
+    user = await authenticate_user(db, body.identifier, body.password)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid credentials",
+        )
+    token = create_access_token(user.id)
+    return AuthTokenOut(access_token=token, user=UserOut.model_validate(user))
+
+
+@router.get("/me", response_model=UserOut)
+async def me(user: User = Depends(get_current_user)) -> UserOut:
+    return UserOut.model_validate(user)
+
+
+@router.get("/oauth-apps", response_model=list[OAuthClientOut])
+async def list_oauth_apps(
+    user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
+) -> list[OAuthClientOut]:
+    res = await db.execute(
+        select(OAuthClient)
+        .where(OAuthClient.user_id == user.id)
+        .order_by(OAuthClient.created_at.desc())
+    )
+    return [OAuthClientOut.model_validate(c) for c in res.scalars().all()]
+
+
+@router.post(
+    "/oauth-apps", response_model=OAuthClientCreatedOut, status_code=status.HTTP_201_CREATED
+)
+async def create_oauth_app(
+    body: OAuthClientCreateIn,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> OAuthClientCreatedOut:
+    client, raw_secret = await create_oauth_client(
+        db,
+        owner=user,
+        name=body.name,
+        description=body.description,
+        redirect_uris=body.redirect_uris,
+    )
+    return OAuthClientCreatedOut(
+        id=client.id,
+        client_id=client.client_id,
+        name=client.name,
+        description=client.description,
+        redirect_uris=client.redirect_uris,
+        created_at=client.created_at,
+        client_secret=raw_secret,
+    )
+
+
+@router.delete("/oauth-apps/{client_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_oauth_app(
+    client_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    res = await db.execute(
+        select(OAuthClient).where(
+            OAuthClient.client_id == client_id, OAuthClient.user_id == user.id
+        )
+    )
+    client = res.scalar_one_or_none()
+    if client is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="App not found")
+    await db.delete(client)
+    await db.commit()
+
+
+@router.post("/oauth-consent")
+async def oauth_consent(
+    body: OAuthConsentApproveIn,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, str | None]:
+    client = await get_oauth_client(db, body.client_id)
+    if client is None:
+        raise HTTPException(status_code=404, detail="Unknown OAuth client")
+    if body.redirect_uri not in (client.redirect_uris or []):
+        raise HTTPException(status_code=400, detail="Invalid redirect_uri")
+    if not body.approved:
+        return {"status": "denied", "code": None, "state": body.state}
+    code = await issue_authorization_code(
+        db,
+        client_id=client.client_id,
+        user_id=user.id,
+        redirect_uri=body.redirect_uri,
+        scope=body.scope,
+        state=body.state,
+    )
+    return {"status": "approved", "code": code, "state": body.state}
+
+
+@router.post("/device-activate")
+async def device_activate(
+    body: DeviceActivateIn,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    normalized = body.user_code.strip().upper().replace("-", "")
+    res = await db.execute(
+        select(OAuthDeviceCode).where(OAuthDeviceCode.user_code == normalized)
+    )
+    device = res.scalar_one_or_none()
+    if device is None:
+        raise HTTPException(status_code=404, detail="Invalid activation code")
+    exp = ensure_utc(device.expires_at)
+    if exp is not None and exp < utcnow():
+        raise HTTPException(status_code=410, detail="Activation code expired")
+    if device.status != "pending":
+        raise HTTPException(status_code=409, detail="Activation code already processed")
+
+    device.user_id = user.id
+    device.status = "authorized" if body.approved else "denied"
+    await db.commit()
+    return {"status": device.status}

@@ -1,0 +1,210 @@
+from datetime import date, datetime
+
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
+
+
+class UserRegisterIn(BaseModel):
+    username: str = Field(min_length=3, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
+    email: EmailStr
+    password: str = Field(min_length=8, max_length=128)
+    display_name: str = ""
+    timezone: str = "UTC"
+
+
+class UserLoginIn(BaseModel):
+    identifier: str  # username or email
+    password: str
+
+
+class UserOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    username: str
+    email: EmailStr
+    display_name: str
+    timezone: str
+    date_format: str
+    created_at: datetime
+
+
+class AuthTokenOut(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserOut
+
+
+class OAuthClientCreateIn(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    description: str = ""
+    redirect_uris: list[str] = Field(min_length=1)
+
+
+class OAuthClientOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    client_id: str
+    name: str
+    description: str
+    redirect_uris: list[str]
+    created_at: datetime
+
+
+class OAuthClientCreatedOut(OAuthClientOut):
+    client_secret: str
+
+
+class MovieOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    tmdb_id: int
+    imdb_id: str | None
+    tvdb_id: int | None
+    slug: str
+    title: str
+    year: int | None
+    overview: str
+    poster_path: str
+    backdrop_path: str
+    runtime: int | None
+    release_date: date | None
+    last_synced_at: datetime
+
+
+class EpisodeOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    tmdb_episode_id: int | None
+    imdb_id: str | None
+    tvdb_id: int | None
+    season_number: int
+    episode_number: int
+    name: str
+    overview: str
+    air_date: date | None
+    runtime: int | None
+    still_path: str
+
+
+class SeasonOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    tmdb_season_number: int
+    name: str
+    overview: str
+    poster_path: str
+    episode_count: int
+    air_date: date | None
+    episodes: list[EpisodeOut] = []
+
+
+class ShowOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    tmdb_id: int
+    imdb_id: str | None
+    tvdb_id: int | None
+    slug: str
+    name: str
+    year: int | None
+    overview: str
+    poster_path: str
+    backdrop_path: str
+    status: str
+    total_episodes: int
+    runtime: int | None
+    first_air_date: date | None
+    last_synced_at: datetime
+
+
+class ShowDetailOut(ShowOut):
+    seasons: list[SeasonOut] = []
+
+
+class ShowProgressOut(BaseModel):
+    show_id: int
+    episodes_watched: int
+    aired_episodes: int
+    total_episodes: int
+    progress_percent: float
+    status: str
+    last_watched_at: datetime | None
+    next_episode: EpisodeOut | None = None
+
+
+class MyShowItemOut(BaseModel):
+    show: ShowOut
+    progress: ShowProgressOut
+
+
+class MyMovieItemOut(BaseModel):
+    movie: MovieOut
+    plays: int
+    last_watched_at: datetime
+    rating: int | None = None
+
+
+class WatchEpisodeIn(BaseModel):
+    watched_at: datetime | None = None
+
+
+class WatchMovieIn(BaseModel):
+    watched_at: datetime | None = None
+
+
+class WatchlistAddIn(BaseModel):
+    item_type: str = Field(pattern=r"^(movie|show|season|episode)$")
+    item_id: int
+    notes: str | None = None
+
+
+class WatchlistItemOut(BaseModel):
+    id: int
+    item_type: str
+    rank: int
+    listed_at: datetime
+    notes: str | None
+    movie: MovieOut | None = None
+    show: ShowOut | None = None
+
+
+class RatingIn(BaseModel):
+    item_type: str = Field(pattern=r"^(movie|show|season|episode)$")
+    item_id: int
+    rating: int = Field(ge=1, le=10)
+
+
+class RatingOut(BaseModel):
+    id: int
+    item_type: str
+    rating: int
+    rated_at: datetime
+    movie_id: int | None = None
+    show_id: int | None = None
+    season_id: int | None = None
+    episode_id: int | None = None
+
+
+class SearchResultItem(BaseModel):
+    media_type: str  # "movie" | "tv"
+    tmdb_id: int
+    title: str
+    year: int | None = None
+    overview: str = ""
+    poster_path: str = ""
+    local_id: int | None = None
+
+
+class UserStatsOut(BaseModel):
+    movies_watched: int
+    episodes_watched: int
+    shows_watching: int
+    shows_completed: int
+    total_watch_minutes: int
+    ratings_count: int
+    watchlist_count: int

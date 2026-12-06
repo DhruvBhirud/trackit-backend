@@ -1,0 +1,222 @@
+from collections.abc import AsyncGenerator
+from typing import Any
+
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
+
+from app.compat.routers import scrobble as scrobble_router
+from app.database import get_db
+from app.deps import get_tmdb_client
+from app.main import app
+from app.models import Base
+from app.services.tmdb_client import TMDBClient, TMDBError
+
+
+class MockTMDBClient(TMDBClient):
+    def __init__(self) -> None:
+        super().__init__(api_key="mock-tmdb-key", base_url="https://mock.tmdb")
+
+    @property
+    def is_configured(self) -> bool:
+        return True
+
+    async def search_multi(self, query: str, page: int = 1) -> dict[str, Any]:
+        return {
+            "results": [
+                {
+                    "id": 1399,
+                    "media_type": "tv",
+                    "name": "Game of Thrones",
+                    "first_air_date": "2011-04-17",
+                    "overview": "Seven noble families fight for control of Westeros.",
+                    "poster_path": "/got.jpg",
+                },
+                {
+                    "id": 278,
+                    "media_type": "movie",
+                    "title": "The Shawshank Redemption",
+                    "release_date": "1994-09-23",
+                    "overview": "Framed in the 1940s...",
+                    "poster_path": "/shawshank.jpg",
+                },
+            ]
+        }
+
+    async def search_movies(self, query: str, page: int = 1) -> dict[str, Any]:
+        return {
+            "results": [
+                {
+                    "id": 278,
+                    "title": "The Shawshank Redemption",
+                    "release_date": "1994-09-23",
+                    "popularity": 99.5,
+                }
+            ]
+        }
+
+    async def search_shows(self, query: str, page: int = 1) -> dict[str, Any]:
+        return {
+            "results": [
+                {
+                    "id": 1399,
+                    "name": "Game of Thrones",
+                    "first_air_date": "2011-04-17",
+                    "popularity": 120.0,
+                }
+            ]
+        }
+
+    async def get_movie(self, tmdb_id: int) -> dict[str, Any]:
+        if tmdb_id == 278:
+            return {
+                "id": 278,
+                "title": "The Shawshank Redemption",
+                "overview": "Two imprisoned men bond over a number of years.",
+                "poster_path": "/shawshank.jpg",
+                "backdrop_path": "/shawshank_bg.jpg",
+                "runtime": 142,
+                "release_date": "1994-09-23",
+                "external_ids": {"imdb_id": "tt0111161", "tvdb_id": None},
+            }
+        raise TMDBError("Not found")
+
+    async def get_show(self, tmdb_id: int) -> dict[str, Any]:
+        if tmdb_id == 1399:
+            return {
+                "id": 1399,
+                "name": "Game of Thrones",
+                "overview": "Seven noble families...",
+                "poster_path": "/got.jpg",
+                "backdrop_path": "/got_bg.jpg",
+                "status": "Ended",
+                "number_of_episodes": 3,
+                "episode_run_time": [55],
+                "first_air_date": "2011-04-17",
+                "external_ids": {"imdb_id": "tt0944947", "tvdb_id": 121361},
+                "seasons": [
+                    {"season_number": 0},
+                    {"season_number": 1},
+                ],
+            }
+        raise TMDBError("Not found")
+
+    async def get_season(self, tmdb_id: int, season_number: int) -> dict[str, Any]:
+        if tmdb_id == 1399 and season_number == 0:
+            return {
+                "season_number": 0,
+                "name": "Specials",
+                "air_date": "2010-12-05",
+                "episodes": [
+                    {
+                        "id": 999001,
+                        "episode_number": 1,
+                        "name": "Inside Game of Thrones",
+                        "air_date": "2010-12-05",
+                        "runtime": 30,
+                    }
+                ],
+            }
+        if tmdb_id == 1399 and season_number == 1:
+            return {
+                "season_number": 1,
+                "name": "Season 1",
+                "air_date": "2011-04-17",
+                "episodes": [
+                    {
+                        "id": 63056,
+                        "episode_number": 1,
+                        "name": "Winter Is Coming",
+                        "air_date": "2011-04-17",
+                        "runtime": 62,
+                        "external_ids": {"imdb_id": "tt1480055", "tvdb_id": 3254641},
+                    },
+                    {
+                        "id": 63057,
+                        "episode_number": 2,
+                        "name": "The Kingsroad",
+                        "air_date": "2011-04-24",
+                        "runtime": 56,
+                        "external_ids": {"imdb_id": "tt1668746", "tvdb_id": 3436411},
+                    },
+                    {
+                        "id": 63058,
+                        "episode_number": 3,
+                        "name": "Unaired Future Episode",
+                        "air_date": "2099-01-01",
+                        "runtime": 55,
+                    },
+                ],
+            }
+        raise TMDBError("Not found")
+
+    async def find_by_external_id(
+        self, external_id: str | int, external_source: str
+    ) -> dict[str, Any]:
+        if external_id == "tt0111161" and external_source == "imdb_id":
+            return {"movie_results": [{"id": 278}], "tv_results": [], "tv_episode_results": []}
+        if external_id == "tt0944947" and external_source == "imdb_id":
+            return {"movie_results": [], "tv_results": [{"id": 1399}], "tv_episode_results": []}
+        if str(external_id) == "3254641" and external_source == "tvdb_id":
+            return {
+                "movie_results": [],
+                "tv_results": [],
+                "tv_episode_results": [
+                    {"show_id": 1399, "season_number": 1, "episode_number": 1}
+                ],
+            }
+        return {"movie_results": [], "tv_results": [], "tv_episode_results": []}
+
+    async def trending(
+        self, media_type: str, time_window: str = "week", page: int = 1
+    ) -> dict[str, Any]:
+        if media_type == "movie":
+            return {
+                "results": [
+                    {
+                        "id": 278,
+                        "title": "The Shawshank Redemption",
+                        "release_date": "1994-09-23",
+                        "overview": "Framed in the 1940s...",
+                        "poster_path": "/shawshank.jpg",
+                    }
+                ]
+            }
+        return {"results": []}
+
+    async def popular(self, media_type: str, page: int = 1) -> dict[str, Any]:
+        return await self.trending(media_type, page=page)
+
+
+@pytest_asyncio.fixture
+async def db_session() -> AsyncGenerator[AsyncSession, None]:
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with session_factory() as session:
+        yield session
+
+    await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
+    scrobble_router._use_memory_store_only = True
+    scrobble_router._memory_scrobble_store.clear()
+
+    async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
+        yield db_session
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_tmdb_client] = lambda: MockTMDBClient()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        yield ac
+    app.dependency_overrides.clear()
