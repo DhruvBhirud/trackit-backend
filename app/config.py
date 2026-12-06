@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     database_url: str = (
         "postgresql+asyncpg://trackit:trackit_dev_password@localhost:5432/trackit"
     )
+    neon_database_url: str = ""
     redis_url: str = "redis://localhost:6379/0"
     celery_broker_url: str = "redis://localhost:6379/1"
     celery_result_backend: str = "redis://localhost:6379/2"

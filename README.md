@@ -43,6 +43,17 @@ FastAPI + SQLAlchemy 2.0 + PostgreSQL backend for **TrackIT**, providing both th
 
    OpenAPI docs are available at `http://localhost:8000/docs` and `http://localhost:8000/openapi.json`.
 
+## Migrating Local Data to NeonDB
+
+To move all local PostgreSQL data (users, imported catalog, watch history, progress, watchlist, ratings, OAuth apps) to NeonDB, set `NEON_DATABASE_URL` in `.env` and run:
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.migrate_to_neondb
+```
+
+If NeonDB already has rows and you want to overwrite them cleanly, pass `--truncate`.
+Then update `DATABASE_URL` in `.env` (or your deployment environment) to your NeonDB URL.
+
 ## Tests & Linting
 
 ```bash

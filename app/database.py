@@ -1,13 +1,49 @@
 from collections.abc import AsyncGenerator
+from typing import Any
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import get_settings
 
-settings = get_settings()
 
-engine = create_async_engine(settings.database_url, echo=False, pool_pre_ping=True)
+def normalize_async_database_url(raw_url: str) -> tuple[str, dict[str, Any]]:
+    """Convert Postgres/Neon URLs for asyncpg and extract SSL connect_args."""
+    url = raw_url.strip()
+    if url.startswith("sqlite"):
+        return url, {}
+
+    if url.startswith("postgres://"):
+        url = "postgresql+asyncpg://" + url[len("postgres://") :]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+asyncpg://" + url[len("postgresql://") :]
+
+    parsed = urlparse(url)
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    ssl_modes = query.pop("sslmode", [])
+    query.pop("channel_binding", None)
+
+    connect_args: dict[str, Any] = {}
+    ssl_mode = ssl_modes[0].lower() if ssl_modes else ""
+    if ssl_mode in ("require", "verify-ca", "verify-full", "prefer") or (
+        parsed.hostname and "neon.tech" in parsed.hostname
+    ):
+        connect_args["ssl"] = "require"
+
+    new_query = urlencode(
+        [(k, v) for k, vals in query.items() for v in vals]
+    )
+    cleaned = urlunparse(parsed._replace(query=new_query))
+    return cleaned, connect_args
+
+
+settings = get_settings()
+_db_url, _db_connect_args = normalize_async_database_url(settings.database_url)
+
+engine = create_async_engine(
+    _db_url, echo=False, pool_pre_ping=True, connect_args=_db_connect_args
+)
 async_session_factory = async_sessionmaker(
     engine, class_=AsyncSession, expire_on_commit=False
 )
