@@ -1,16 +1,20 @@
+import os
 from collections.abc import AsyncGenerator
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from app.config import get_settings
 
 
 def normalize_async_database_url(raw_url: str) -> tuple[str, dict[str, Any]]:
     """Convert Postgres/Neon URLs for asyncpg and extract SSL connect_args."""
-    url = raw_url.strip()
+    url = raw_url.strip().strip('"').strip("'")
+    if not url:
+        url = "postgresql+asyncpg://trackit:trackit_dev_password@localhost:5432/trackit"
     if url.startswith("sqlite"):
         return url, {}
 
@@ -40,10 +44,15 @@ def normalize_async_database_url(raw_url: str) -> tuple[str, dict[str, Any]]:
 
 settings = get_settings()
 _db_url, _db_connect_args = normalize_async_database_url(settings.database_url)
+_engine_kwargs: dict[str, Any] = {
+    "echo": False,
+    "pool_pre_ping": True,
+    "connect_args": _db_connect_args,
+}
+if os.environ.get("VERCEL"):
+    _engine_kwargs["poolclass"] = NullPool
 
-engine = create_async_engine(
-    _db_url, echo=False, pool_pre_ping=True, connect_args=_db_connect_args
-)
+engine = create_async_engine(_db_url, **_engine_kwargs)
 async_session_factory = async_sessionmaker(
     engine, class_=AsyncSession, expire_on_commit=False
 )

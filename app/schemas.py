@@ -1,10 +1,13 @@
 import math
 from datetime import date, datetime
+from typing import Generic, TypeVar
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
+T = TypeVar("T")
 
-class PaginatedOut[T](BaseModel):
+
+class PaginatedOut(BaseModel, Generic[T]):
     items: list[T]
     total: int
     page: int
@@ -14,7 +17,7 @@ class PaginatedOut[T](BaseModel):
     has_prev: bool
 
 
-def build_paginated[T](items: list[T], *, total: int, page: int, limit: int) -> PaginatedOut[T]:
+def build_paginated(items: list[T], *, total: int, page: int, limit: int) -> PaginatedOut[T]:
     pages = math.ceil(total / limit) if total > 0 else 0
     return PaginatedOut[T](
         items=items,
