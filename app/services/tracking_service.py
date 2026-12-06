@@ -92,27 +92,53 @@ class HistoryService:
         *,
         recompute: bool = True,
     ) -> WatchHistory:
-        dt = resolve_watched_at(watched_at, episode.air_date)
-        entry = WatchHistory(
-            user_id=self.user_id,
-            item_type="episode",
-            episode_id=episode.id,
-            watched_at=dt,
+        entries = await self.add_episodes_bulk(
+            [(episode, watched_at)],
             action=action,
+            recompute_show_ids={episode.show_id} if recompute else None,
         )
-        self.db.add(entry)
-        await self.db.execute(
-            delete(WatchlistItem).where(
-                WatchlistItem.user_id == self.user_id,
-                WatchlistItem.item_type == "episode",
-                WatchlistItem.episode_id == episode.id,
+        return entries[0]
+
+    async def add_episodes_bulk(
+        self,
+        episodes_with_dates: list[tuple[Episode, datetime | str | None]],
+        action: str = "watch",
+        *,
+        recompute_show_ids: set[int] | None = None,
+    ) -> list[WatchHistory]:
+        if not episodes_with_dates:
+            return []
+
+        entries = [
+            WatchHistory(
+                user_id=self.user_id,
+                item_type="episode",
+                episode_id=ep.id,
+                watched_at=resolve_watched_at(watched_at, ep.air_date),
+                action=action,
             )
-        )
+            for ep, watched_at in episodes_with_dates
+        ]
+        self.db.add_all(entries)
+
+        ep_ids = [ep.id for ep, _ in episodes_with_dates]
+        for start in range(0, len(ep_ids), 500):
+            chunk = ep_ids[start : start + 500]
+            await self.db.execute(
+                delete(WatchlistItem).where(
+                    WatchlistItem.user_id == self.user_id,
+                    WatchlistItem.item_type == "episode",
+                    WatchlistItem.episode_id.in_(chunk),
+                )
+            )
+
         await touch_activity(self.db, self.user_id, "episodes_watched_at")
         await self.db.flush()
-        if recompute:
-            await self.recompute_show_progress(episode.show_id)
-        return entry
+
+        for show_id in recompute_show_ids or ():
+            await self.recompute_show_progress(show_id)
+
+        return entries
 
     async def add_show_selection(
         self,
@@ -131,7 +157,7 @@ class HistoryService:
         for ep in all_eps:
             eps_by_season.setdefault(ep.season_number, []).append(ep)
 
-        added = 0
+        batch: list[tuple[Episode, datetime | str | None]] = []
         today = date.today()
         if not seasons_spec:
             for ep in all_eps:
@@ -139,8 +165,7 @@ class HistoryService:
                     continue
                 if ep.air_date is not None and ep.air_date > today:
                     continue
-                await self.add_episode(ep, default_watched_at, recompute=False)
-                added += 1
+                batch.append((ep, default_watched_at))
         else:
             for s_item in seasons_spec:
                 s_num = s_item.number if hasattr(s_item, "number") else s_item["number"]
@@ -154,8 +179,7 @@ class HistoryService:
                 )
                 if not ep_items:
                     for ep in eps_by_season.get(int(s_num), []):
-                        await self.add_episode(ep, s_watched, recompute=False)
-                        added += 1
+                        batch.append((ep, s_watched))
                 else:
                     for e_item in ep_items:
                         e_num = (
@@ -168,10 +192,10 @@ class HistoryService:
                         ) or s_watched
                         ep = ep_by_key.get((int(s_num), int(e_num)))
                         if ep is not None:
-                            await self.add_episode(ep, e_watched, recompute=False)
-                            added += 1
+                            batch.append((ep, e_watched))
 
-        if added > 0:
+        if batch:
+            await self.add_episodes_bulk(batch)
             await self.db.execute(
                 delete(WatchlistItem).where(
                     WatchlistItem.user_id == self.user_id,
@@ -180,7 +204,7 @@ class HistoryService:
                 )
             )
             await self.recompute_show_progress(show.id)
-        return added
+        return len(batch)
 
     async def remove_history_by_ids(self, history_ids: list[int]) -> tuple[int, int]:
         if not history_ids:

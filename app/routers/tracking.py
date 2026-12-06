@@ -42,6 +42,28 @@ from app.services.tracking_service import (
 router = APIRouter(prefix="/api/v1/tracking", tags=["tracking"])
 
 
+async def _filter_unwatched_episodes(
+    db: AsyncSession, user_id: int, episodes: list[Episode]
+) -> list[Episode]:
+    if not episodes:
+        return []
+    ep_ids = [e.id for e in episodes]
+    watched_ids: set[int] = set()
+    for start in range(0, len(ep_ids), 500):
+        chunk = ep_ids[start : start + 500]
+        rows = (
+            await db.execute(
+                select(WatchHistory.episode_id).where(
+                    WatchHistory.user_id == user_id,
+                    WatchHistory.item_type == "episode",
+                    WatchHistory.episode_id.in_(chunk),
+                )
+            )
+        ).scalars().all()
+        watched_ids.update(rows)
+    return [ep for ep in episodes if ep.id not in watched_ids]
+
+
 @router.post("/episodes/{episode_id}/watch")
 async def watch_episode(
     episode_id: int,
@@ -61,7 +83,7 @@ async def watch_episode(
     mark_prev_seasons = bool(body and body.mark_previous_seasons)
 
     svc = HistoryService(db, user.id)
-    added = 0
+    batch: list[tuple[Episode, object]] = []
 
     if mark_prev_in_season or mark_prev_seasons:
         today = date.today()
@@ -71,53 +93,41 @@ async def watch_episode(
             .order_by(Episode.season_number.asc(), Episode.episode_number.asc())
         )
         all_eps = list(show_eps_res.scalars().all())
-        to_catch_up: list[Episode] = []
+        candidates: list[Episode] = []
         for candidate in all_eps:
             if candidate.id == episode.id:
                 continue
             if candidate.air_date is not None and candidate.air_date > today:
                 continue
-            if (
-                mark_prev_seasons
-                and 0 < candidate.season_number < episode.season_number
-            ):
-                to_catch_up.append(candidate)
+            if mark_prev_seasons and 0 < candidate.season_number < episode.season_number:
+                candidates.append(candidate)
             elif (
                 mark_prev_in_season
                 and candidate.season_number == episode.season_number
                 and candidate.episode_number < episode.episode_number
             ):
-                to_catch_up.append(candidate)
+                candidates.append(candidate)
 
-        if to_catch_up:
-            already_watched = set(
-                (
-                    await db.execute(
-                        select(WatchHistory.episode_id).where(
-                            WatchHistory.user_id == user.id,
-                            WatchHistory.item_type == "episode",
-                            WatchHistory.episode_id.in_([e.id for e in to_catch_up]),
-                        )
-                    )
-                )
-                .scalars()
-                .all()
+        unwatched_prior = await _filter_unwatched_episodes(db, user.id, candidates)
+        batch.extend((ep_item, watched_at) for ep_item in unwatched_prior)
+
+    batch.append((episode, watched_at))
+    entries = await svc.add_episodes_bulk(batch, recompute_show_ids={episode.show_id})
+    entry = entries[-1]
+    progress = (
+        await db.execute(
+            select(UserShowProgress).where(
+                UserShowProgress.user_id == user.id,
+                UserShowProgress.show_id == episode.show_id,
             )
-            for ep_item in to_catch_up:
-                if ep_item.id in already_watched:
-                    continue
-                await svc.add_episode(ep_item, watched_at, recompute=False)
-                added += 1
-
-    entry = await svc.add_episode(episode, watched_at, recompute=False)
-    added += 1
-    progress = await svc.recompute_show_progress(episode.show_id)
+        )
+    ).scalar_one()
     await db.commit()
     return {
         "history_id": entry.id,
         "episode_id": episode.id,
         "show_id": episode.show_id,
-        "added": added,
+        "added": len(entries),
         "progress_percent": progress.progress_percent,
         "status": progress.status,
     }
@@ -146,6 +156,8 @@ async def watch_season(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, int | float | str]:
+    from datetime import date
+
     res = await db.execute(
         select(Season).options(selectinload(Season.episodes)).where(Season.id == season_id)
     )
@@ -153,15 +165,34 @@ async def watch_season(
     if season is None:
         raise HTTPException(status_code=404, detail="Season not found")
 
+    today = date.today()
+    eligible_eps = [
+        ep
+        for ep in sorted(season.episodes, key=lambda e: e.episode_number)
+        if ep.air_date is None or ep.air_date <= today
+    ]
+    unwatched_eps = await _filter_unwatched_episodes(db, user.id, eligible_eps)
+
     svc = HistoryService(db, user.id)
-    added = 0
-    for ep in sorted(season.episodes, key=lambda e: e.episode_number):
-        await svc.add_episode(ep, recompute=False)
-        added += 1
-    progress = await svc.recompute_show_progress(season.show_id)
+    if unwatched_eps:
+        await svc.add_episodes_bulk(
+            [(ep, None) for ep in unwatched_eps],
+            recompute_show_ids={season.show_id},
+        )
+    else:
+        await svc.recompute_show_progress(season.show_id)
+
+    progress = (
+        await db.execute(
+            select(UserShowProgress).where(
+                UserShowProgress.user_id == user.id,
+                UserShowProgress.show_id == season.show_id,
+            )
+        )
+    ).scalar_one()
     await db.commit()
     return {
-        "added": added,
+        "added": len(unwatched_eps),
         "show_id": season.show_id,
         "progress_percent": progress.progress_percent,
         "status": progress.status,
@@ -193,27 +224,11 @@ async def watch_show(
         .order_by(Episode.season_number.asc(), Episode.episode_number.asc())
     )
     aired_eps = list(ep_res.scalars().all())
-    watched_ids = set(
-        (
-            await db.execute(
-                select(WatchHistory.episode_id).where(
-                    WatchHistory.user_id == user.id,
-                    WatchHistory.item_type == "episode",
-                    WatchHistory.episode_id.in_([e.id for e in aired_eps]),
-                )
-            )
-        )
-        .scalars()
-        .all()
-    ) if aired_eps else set()
+    unwatched_eps = await _filter_unwatched_episodes(db, user.id, aired_eps)
 
     svc = HistoryService(db, user.id)
-    added = 0
-    for ep in aired_eps:
-        if ep.id in watched_ids:
-            continue
-        await svc.add_episode(ep, recompute=False)
-        added += 1
+    if unwatched_eps:
+        await svc.add_episodes_bulk([(ep, None) for ep in unwatched_eps])
 
     await db.execute(
         delete(WatchlistItem).where(
@@ -225,7 +240,7 @@ async def watch_show(
     progress = await svc.recompute_show_progress(show.id)
     await db.commit()
     return {
-        "added": added,
+        "added": len(unwatched_eps),
         "show_id": show.id,
         "progress_percent": progress.progress_percent,
         "status": progress.status,
