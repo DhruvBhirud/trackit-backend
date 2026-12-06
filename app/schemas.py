@@ -163,6 +163,8 @@ class ShowProgressOut(BaseModel):
     last_watched_at: datetime | None
     next_episode: EpisodeOut | None = None
     watched_episode_ids: list[int] = []
+    watchlist_id: int | None = None
+    rating: int | None = None
 
 
 class MyShowItemOut(BaseModel):

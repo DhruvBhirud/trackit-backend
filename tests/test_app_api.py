@@ -148,11 +148,32 @@ async def test_catalog_import_and_watch_tracking(client: AsyncClient) -> None:
     assert ms_data["total"] == 1
     assert ms_data["items"][0]["progress"]["progress_percent"] == 100.0
 
+    rate_show = await client.post(
+        "/api/v1/tracking/ratings",
+        headers=headers,
+        json={"item_type": "show", "item_id": show["id"], "rating": 9},
+    )
+    assert rate_show.status_code == 200
+
     prog_resp = await client.get(
         f"/api/v1/tracking/shows/{show['id']}/progress", headers=headers
     )
     assert prog_resp.status_code == 200
+    assert prog_resp.json()["rating"] == 9
     assert set(prog_resp.json()["watched_episode_ids"]) == {ep1["id"], ep2["id"]}
+
+    del_show_rate = await client.delete(
+        f"/api/v1/tracking/ratings?item_type=show&item_id={show['id']}",
+        headers=headers,
+    )
+    assert del_show_rate.status_code == 200
+    assert del_show_rate.json()["removed"] == 1
+
+    prog_after_del = await client.get(
+        f"/api/v1/tracking/shows/{show['id']}/progress", headers=headers
+    )
+    assert prog_after_del.status_code == 200
+    assert prog_after_del.json()["rating"] is None
 
     my_movies = await client.get(
         "/api/v1/tracking/my-movies?page=1&limit=12&q=shaw", headers=headers

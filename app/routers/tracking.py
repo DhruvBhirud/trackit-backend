@@ -309,6 +309,29 @@ async def get_show_progress(
     else:
         prog_status = "plan_to_watch"
 
+    wl_res = await db.execute(
+        select(WatchlistItem.id)
+        .where(
+            WatchlistItem.user_id == user.id,
+            WatchlistItem.item_type == "show",
+            WatchlistItem.show_id == show.id,
+        )
+        .limit(1)
+    )
+    watchlist_id = wl_res.scalar_one_or_none()
+
+    r_res = await db.execute(
+        select(Rating.rating)
+        .where(
+            Rating.user_id == user.id,
+            Rating.item_type == "show",
+            Rating.show_id == show.id,
+        )
+        .order_by(Rating.rated_at.desc())
+        .limit(1)
+    )
+    rating_val = r_res.scalar_one_or_none()
+
     return ShowProgressOut(
         show_id=show.id,
         episodes_watched=completed,
@@ -323,6 +346,8 @@ async def get_show_progress(
             else None
         ),
         watched_episode_ids=detail["watched_episode_ids"],
+        watchlist_id=watchlist_id,
+        rating=rating_val,
     )
 
 
@@ -596,13 +621,16 @@ async def upsert_rating(
     }[body.item_type]
 
     res = await db.execute(
-        select(Rating).where(
+        select(Rating)
+        .where(
             Rating.user_id == user.id,
             Rating.item_type == body.item_type,
             fk_col == body.item_id,
         )
+        .order_by(Rating.rated_at.desc())
     )
-    rating_obj = res.scalar_one_or_none()
+    existing_rows = list(res.scalars().all())
+    rating_obj = existing_rows[0] if existing_rows else None
     if rating_obj is None:
         kwargs = {f"{body.item_type}_id": body.item_id}
         rating_obj = Rating(
@@ -615,6 +643,8 @@ async def upsert_rating(
     else:
         rating_obj.rating = body.rating
         rating_obj.rated_at = utcnow()
+        for dup in existing_rows[1:]:
+            await db.delete(dup)
 
     field = {
         "movie": "movies_rated_at",
@@ -637,6 +667,39 @@ async def upsert_rating(
     )
 
 
+@router.delete("/ratings", status_code=status.HTTP_200_OK)
+async def delete_rating(
+    item_type: str = Query(pattern=r"^(movie|show|season|episode)$"),
+    item_id: int = Query(ge=1),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, int]:
+    fk_col = {
+        "movie": Rating.movie_id,
+        "show": Rating.show_id,
+        "season": Rating.season_id,
+        "episode": Rating.episode_id,
+    }[item_type]
+    res = await db.execute(
+        delete(Rating).where(
+            Rating.user_id == user.id,
+            Rating.item_type == item_type,
+            fk_col == item_id,
+        )
+    )
+    removed = res.rowcount or 0
+    if removed:
+        field = {
+            "movie": "movies_rated_at",
+            "show": "shows_rated_at",
+            "season": "seasons_rated_at",
+            "episode": "episodes_rated_at",
+        }[item_type]
+        await touch_activity(db, user.id, field)
+        await db.commit()
+    return {"removed": removed}
+
+
 @router.get("/movies/{movie_id}/status")
 async def movie_user_status(
     movie_id: int,
@@ -652,19 +715,24 @@ async def movie_user_status(
     )
     plays = int(plays_res.scalar_one() or 0)
     wl_res = await db.execute(
-        select(WatchlistItem.id).where(
+        select(WatchlistItem.id)
+        .where(
             WatchlistItem.user_id == user.id,
             WatchlistItem.item_type == "movie",
             WatchlistItem.movie_id == movie_id,
         )
+        .limit(1)
     )
     wl_id = wl_res.scalar_one_or_none()
     r_res = await db.execute(
-        select(Rating.rating).where(
+        select(Rating.rating)
+        .where(
             Rating.user_id == user.id,
             Rating.item_type == "movie",
             Rating.movie_id == movie_id,
         )
+        .order_by(Rating.rated_at.desc())
+        .limit(1)
     )
     rating_val = r_res.scalar_one_or_none()
     return {
