@@ -2,7 +2,7 @@ import math
 from datetime import date, datetime
 from typing import Generic, TypeVar
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 T = TypeVar("T")
 
@@ -37,10 +37,43 @@ class UserRegisterIn(BaseModel):
     display_name: str = ""
     timezone: str = "UTC"
 
+    @field_validator("username", "email", "display_name", "timezone", mode="before")
+    @classmethod
+    def _strip_text_fields(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+    @field_validator("password")
+    @classmethod
+    def _validate_password(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Password cannot be empty or spaces only")
+        if value != value.strip():
+            raise ValueError("Password cannot start or end with spaces")
+        return value
+
 
 class UserLoginIn(BaseModel):
-    identifier: str  # username or email
-    password: str
+    identifier: str = Field(min_length=1, max_length=255)  # username or email
+    password: str = Field(min_length=1, max_length=128)
+
+    @field_validator("identifier", mode="before")
+    @classmethod
+    def _strip_identifier(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                raise ValueError("Username or email cannot be empty")
+            return stripped
+        return value
+
+    @field_validator("password")
+    @classmethod
+    def _validate_login_password(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Password cannot be empty or spaces only")
+        return value
 
 
 class UserOut(BaseModel):

@@ -31,12 +31,41 @@ async def test_auth_and_oauth_apps(client: AsyncClient) -> None:
     assert me_resp.status_code == 200
     assert me_resp.json()["email"] == "user@example.com"
 
-    # Login again
+    # Login again (with accidental leading/trailing spaces on identifier)
     login_resp = await client.post(
         "/api/v1/auth/login",
-        json={"identifier": "testuser", "password": "StrongPassword123!"},
+        json={"identifier": "  testuser  ", "password": "StrongPassword123!"},
     )
     assert login_resp.status_code == 200
+
+    # Blank / whitespace-only identifier or leading/trailing whitespace in password fails cleanly
+    bad_login = await client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "   ", "password": "   "},
+    )
+    assert bad_login.status_code == 422
+
+    bad_reg_pw = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "username": "  trimmed_user  ",
+            "email": " trimmed@example.com ",
+            "password": " StrongPassword123! ",
+        },
+    )
+    assert bad_reg_pw.status_code == 422
+
+    ok_trimmed_reg = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "username": "  trimmed_user  ",
+            "email": " trimmed@example.com ",
+            "password": "StrongPassword123!",
+        },
+    )
+    assert ok_trimmed_reg.status_code == 201
+    assert ok_trimmed_reg.json()["user"]["username"] == "trimmed_user"
+    assert ok_trimmed_reg.json()["user"]["email"] == "trimmed@example.com"
 
     # Create OAuth app
     app_resp = await client.post(
