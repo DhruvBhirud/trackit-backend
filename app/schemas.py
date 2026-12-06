@@ -217,6 +217,7 @@ class MyMovieItemOut(BaseModel):
     plays: int
     last_watched_at: datetime
     rating: int | None = None
+    watchlist_id: int | None = None
 
 
 class WatchEpisodeIn(BaseModel):
@@ -275,6 +276,7 @@ class SearchResultItem(BaseModel):
     overview: str = ""
     poster_path: str = ""
     local_id: int | None = None
+    watchlist_id: int | None = None
 
 
 class UserStatsOut(BaseModel):

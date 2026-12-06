@@ -207,6 +207,42 @@ async def watch_season(
     }
 
 
+@router.delete("/seasons/{season_id}/watch", status_code=status.HTTP_200_OK)
+async def unwatch_season(
+    season_id: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, int | float | str]:
+    res = await db.execute(
+        select(Season).options(selectinload(Season.episodes)).where(Season.id == season_id)
+    )
+    season = res.scalar_one_or_none()
+    if season is None:
+        raise HTTPException(status_code=404, detail="Season not found")
+
+    ep_ids = [ep.id for ep in season.episodes]
+    svc = HistoryService(db, user.id)
+    removed = await svc.remove_history_for_episodes(ep_ids, season.show_id)
+    if not removed:
+        await svc.recompute_show_progress(season.show_id)
+
+    progress = (
+        await db.execute(
+            select(UserShowProgress).where(
+                UserShowProgress.user_id == user.id,
+                UserShowProgress.show_id == season.show_id,
+            )
+        )
+    ).scalar_one()
+    await db.commit()
+    return {
+        "removed": removed,
+        "show_id": season.show_id,
+        "progress_percent": progress.progress_percent,
+        "status": progress.status,
+    }
+
+
 @router.post("/shows/{show_id}/watch")
 async def watch_show(
     show_id: int,
@@ -249,6 +285,44 @@ async def watch_show(
     await db.commit()
     return {
         "added": len(unwatched_eps),
+        "show_id": show.id,
+        "progress_percent": progress.progress_percent,
+        "status": progress.status,
+    }
+
+
+@router.delete("/shows/{show_id}/watch", status_code=status.HTTP_200_OK)
+async def unwatch_show(
+    show_id: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, int | float | str]:
+    res = await db.execute(select(Show).where(Show.id == show_id))
+    show = res.scalar_one_or_none()
+    if show is None:
+        raise HTTPException(status_code=404, detail="Show not found")
+
+    ep_ids = list(
+        (await db.execute(select(Episode.id).where(Episode.show_id == show.id)))
+        .scalars()
+        .all()
+    )
+    svc = HistoryService(db, user.id)
+    removed = await svc.remove_history_for_episodes(ep_ids, show.id)
+    if not removed:
+        await svc.recompute_show_progress(show.id)
+
+    progress = (
+        await db.execute(
+            select(UserShowProgress).where(
+                UserShowProgress.user_id == user.id,
+                UserShowProgress.show_id == show.id,
+            )
+        )
+    ).scalar_one()
+    await db.commit()
+    return {
+        "removed": removed,
         "show_id": show.id,
         "progress_percent": progress.progress_percent,
         "status": progress.status,
@@ -343,6 +417,15 @@ async def get_my_movies(
     )
     ratings_by_id = {row.movie_id: row.rating for row in r_res.all()}
 
+    wl_res = await db.execute(
+        select(WatchlistItem.movie_id, WatchlistItem.id).where(
+            WatchlistItem.user_id == user.id,
+            WatchlistItem.item_type == "movie",
+            WatchlistItem.movie_id.in_(movie_ids),
+        )
+    )
+    wl_by_id = {row.movie_id: row.id for row in wl_res.all()}
+
     items: list[MyMovieItemOut] = []
     for row in rows:
         movie = movies_by_id.get(row.movie_id)
@@ -354,6 +437,7 @@ async def get_my_movies(
                 plays=int(row.plays),
                 last_watched_at=row.last_watched_at,
                 rating=ratings_by_id.get(movie.id),
+                watchlist_id=wl_by_id.get(movie.id),
             )
         )
     return build_paginated(items, total=total, page=page, limit=limit)
@@ -490,6 +574,18 @@ async def get_my_shows(
     )
     show_ids = [prog.show_id for prog in rows if prog.show is not None]
     next_ep_map = await get_next_episodes_for_shows(db, user.id, show_ids)
+    wl_show_map: dict[int, int] = {}
+    if show_ids:
+        wl_show_rows = (
+            await db.execute(
+                select(WatchlistItem.show_id, WatchlistItem.id).where(
+                    WatchlistItem.user_id == user.id,
+                    WatchlistItem.item_type == "show",
+                    WatchlistItem.show_id.in_(show_ids),
+                )
+            )
+        ).all()
+        wl_show_map = {row.show_id: row.id for row in wl_show_rows if row.show_id is not None}
 
     items: list[MyShowItemOut] = []
     for prog in rows:
@@ -510,6 +606,7 @@ async def get_my_shows(
                     next_episode=(
                         EpisodeOut.model_validate(next_ep) if next_ep is not None else None
                     ),
+                    watchlist_id=wl_show_map.get(prog.show.id),
                 ),
             )
         )

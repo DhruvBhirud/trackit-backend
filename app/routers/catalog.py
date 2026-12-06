@@ -7,8 +7,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.database import get_db
-from app.deps import get_current_user, get_tmdb_client
-from app.models import Movie, Season, Show, User
+from app.deps import get_current_user, get_optional_user, get_tmdb_client
+from app.models import Movie, Season, Show, User, WatchlistItem
 from app.schemas import (
     MovieOut,
     PaginatedOut,
@@ -24,8 +24,55 @@ from app.services.tmdb_client import TMDBClient, TMDBError, TMDBNotConfiguredErr
 router = APIRouter(prefix="/api/v1/catalog", tags=["catalog"])
 
 
+async def _attach_watchlist_ids(
+    db: AsyncSession, viewer: User | None, items: list[SearchResultItem]
+) -> list[SearchResultItem]:
+    if viewer is None or not items:
+        return items
+    movie_ids = [it.local_id for it in items if it.media_type == "movie" and it.local_id]
+    show_ids = [it.local_id for it in items if it.media_type == "tv" and it.local_id]
+
+    wl_movies: dict[int, int] = {}
+    if movie_ids:
+        m_rows = (
+            await db.execute(
+                select(WatchlistItem.movie_id, WatchlistItem.id).where(
+                    WatchlistItem.user_id == viewer.id,
+                    WatchlistItem.item_type == "movie",
+                    WatchlistItem.movie_id.in_(movie_ids),
+                )
+            )
+        ).all()
+        wl_movies = {r.movie_id: r.id for r in m_rows if r.movie_id is not None}
+
+    wl_shows: dict[int, int] = {}
+    if show_ids:
+        s_rows = (
+            await db.execute(
+                select(WatchlistItem.show_id, WatchlistItem.id).where(
+                    WatchlistItem.user_id == viewer.id,
+                    WatchlistItem.item_type == "show",
+                    WatchlistItem.show_id.in_(show_ids),
+                )
+            )
+        ).all()
+        wl_shows = {r.show_id: r.id for r in s_rows if r.show_id is not None}
+
+    for it in items:
+        if it.local_id:
+            it.watchlist_id = (
+                wl_movies.get(it.local_id)
+                if it.media_type == "movie"
+                else wl_shows.get(it.local_id)
+            )
+    return items
+
+
 async def _map_tmdb_results(
-    db: AsyncSession, raw_results: list[dict[str, Any]], forced_media_type: str | None = None
+    db: AsyncSession,
+    raw_results: list[dict[str, Any]],
+    forced_media_type: str | None = None,
+    viewer: User | None = None,
 ) -> list[SearchResultItem]:
     if not raw_results:
         return []
@@ -75,7 +122,7 @@ async def _map_tmdb_results(
                 local_id=local_id,
             )
         )
-    return items
+    return await _attach_watchlist_ids(db, viewer, items)
 
 
 async def _fetch_tmdb_slice(
@@ -119,6 +166,7 @@ async def search_catalog(
     limit: int = Query(default=18, ge=1, le=50),
     db: AsyncSession = Depends(get_db),
     tmdb: TMDBClient = Depends(get_tmdb_client),
+    viewer: User | None = Depends(get_optional_user),
 ) -> PaginatedOut[SearchResultItem]:
     if tmdb.is_configured:
         try:
@@ -126,12 +174,16 @@ async def search_catalog(
                 raw, total = await _fetch_tmdb_slice(
                     lambda p: tmdb.search_movies(q, page=p), page=page, limit=limit
                 )
-                items = await _map_tmdb_results(db, raw, forced_media_type="movie")
+                items = await _map_tmdb_results(
+                    db, raw, forced_media_type="movie", viewer=viewer
+                )
             elif media_type == "tv":
                 raw, total = await _fetch_tmdb_slice(
                     lambda p: tmdb.search_shows(q, page=p), page=page, limit=limit
                 )
-                items = await _map_tmdb_results(db, raw, forced_media_type="tv")
+                items = await _map_tmdb_results(
+                    db, raw, forced_media_type="tv", viewer=viewer
+                )
             else:
                 raw, total = await _fetch_tmdb_slice(
                     lambda p: tmdb.search_multi(q, page=p),
@@ -139,7 +191,7 @@ async def search_catalog(
                     limit=limit,
                     filter_multi=True,
                 )
-                items = await _map_tmdb_results(db, raw)
+                items = await _map_tmdb_results(db, raw, viewer=viewer)
             return build_paginated(items, total=total, page=page, limit=limit)
         except TMDBNotConfiguredError:
             pass
@@ -179,7 +231,10 @@ async def search_catalog(
             )
     total = len(all_local)
     offset = (page - 1) * limit
-    return build_paginated(all_local[offset : offset + limit], total=total, page=page, limit=limit)
+    sliced_local = await _attach_watchlist_ids(
+        db, viewer, all_local[offset : offset + limit]
+    )
+    return build_paginated(sliced_local, total=total, page=page, limit=limit)
 
 
 async def _discover_for_type(
@@ -190,6 +245,7 @@ async def _discover_for_type(
     *,
     page: int,
     limit: int,
+    viewer: User | None = None,
 ) -> tuple[list[SearchResultItem], int]:
     if tmdb.is_configured:
         try:
@@ -199,7 +255,9 @@ async def _discover_for_type(
                 else (lambda p: tmdb.popular(media_type, page=p))
             )
             raw, total = await _fetch_tmdb_slice(fetcher, page=page, limit=limit)
-            items = await _map_tmdb_results(db, raw, forced_media_type=media_type)
+            items = await _map_tmdb_results(
+                db, raw, forced_media_type=media_type, viewer=viewer
+            )
             return items, total
         except TMDBNotConfiguredError:
             pass
@@ -227,7 +285,7 @@ async def _discover_for_type(
             )
             for m in m_res.scalars().all()
         ]
-        return items, total
+        return await _attach_watchlist_ids(db, viewer, items), total
 
     total = int((await db.execute(select(func.count(Show.id)))).scalar_one() or 0)
     s_res = await db.execute(
@@ -248,7 +306,7 @@ async def _discover_for_type(
         )
         for s in s_res.scalars().all()
     ]
-    return items, total
+    return await _attach_watchlist_ids(db, viewer, items), total
 
 
 @router.get("/discover", response_model=PaginatedOut[SearchResultItem])
@@ -259,14 +317,15 @@ async def discover_catalog(
     limit: int = Query(default=18, ge=1, le=50),
     db: AsyncSession = Depends(get_db),
     tmdb: TMDBClient = Depends(get_tmdb_client),
+    viewer: User | None = Depends(get_optional_user),
 ) -> PaginatedOut[SearchResultItem]:
     if media_type == "all":
         per_type_limit = max(1, limit // 2)
         movies, m_total = await _discover_for_type(
-            db, tmdb, "movie", category, page=page, limit=per_type_limit
+            db, tmdb, "movie", category, page=page, limit=per_type_limit, viewer=viewer
         )
         shows, s_total = await _discover_for_type(
-            db, tmdb, "tv", category, page=page, limit=per_type_limit
+            db, tmdb, "tv", category, page=page, limit=per_type_limit, viewer=viewer
         )
         combined: list[SearchResultItem] = []
         for idx in range(max(len(movies), len(shows))):
@@ -276,7 +335,7 @@ async def discover_catalog(
                 combined.append(movies[idx])
         return build_paginated(combined, total=m_total + s_total, page=page, limit=limit)
     items, total = await _discover_for_type(
-        db, tmdb, media_type, category, page=page, limit=limit
+        db, tmdb, media_type, category, page=page, limit=limit, viewer=viewer
     )
     return build_paginated(items, total=total, page=page, limit=limit)
 

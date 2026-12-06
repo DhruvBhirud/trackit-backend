@@ -315,3 +315,20 @@ async def test_episode_watch_catchup_options(client: AsyncClient) -> None:
     assert prog["episode_plays"][str(s1["episodes"][0]["id"])] == 2
     assert prog["episode_plays"][str(s1["episodes"][1]["id"])] == 2
     assert prog["episode_plays"][str(s2["episodes"][0]["id"])] == 1
+
+    # Bulk unwatch a single season (Season 1)
+    unwatch_s1 = await client.delete(
+        f"/api/v1/tracking/seasons/{s1['id']}/watch", headers=headers
+    )
+    assert unwatch_s1.status_code == 200
+    assert unwatch_s1.json()["removed"] == 4  # 2 episodes x 2 plays each
+    assert unwatch_s1.json()["progress_percent"] == 50.0  # Season 2 still watched
+
+    # Bulk unwatch all seasons on the show
+    unwatch_all = await client.delete(
+        f"/api/v1/tracking/shows/{show['id']}/watch", headers=headers
+    )
+    assert unwatch_all.status_code == 200
+    assert unwatch_all.json()["removed"] == 2  # Season 2 episodes
+    assert unwatch_all.json()["progress_percent"] == 0.0
+    assert unwatch_all.json()["status"] == "plan_to_watch"

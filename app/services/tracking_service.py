@@ -251,14 +251,17 @@ class HistoryService:
     async def remove_history_for_episodes(self, episode_ids: list[int], show_id: int | None) -> int:
         if not episode_ids:
             return 0
-        res = await self.db.execute(
-            delete(WatchHistory).where(
-                WatchHistory.user_id == self.user_id,
-                WatchHistory.item_type == "episode",
-                WatchHistory.episode_id.in_(episode_ids),
+        count = 0
+        for start in range(0, len(episode_ids), 500):
+            chunk = episode_ids[start : start + 500]
+            res = await self.db.execute(
+                delete(WatchHistory).where(
+                    WatchHistory.user_id == self.user_id,
+                    WatchHistory.item_type == "episode",
+                    WatchHistory.episode_id.in_(chunk),
+                )
             )
-        )
-        count = res.rowcount or 0
+            count += res.rowcount or 0
         if count:
             await touch_activity(self.db, self.user_id, "episodes_watched_at")
             if show_id is not None:
