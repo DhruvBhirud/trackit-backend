@@ -118,6 +118,70 @@ async def watch_season(
     }
 
 
+@router.post("/shows/{show_id}/watch")
+async def watch_show(
+    show_id: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, int | float | str]:
+    from datetime import date
+
+    res = await db.execute(select(Show).where(Show.id == show_id))
+    show = res.scalar_one_or_none()
+    if show is None:
+        raise HTTPException(status_code=404, detail="Show not found")
+
+    today = date.today()
+    ep_res = await db.execute(
+        select(Episode)
+        .where(
+            Episode.show_id == show.id,
+            Episode.season_number > 0,
+            Episode.air_date.is_not(None),
+            Episode.air_date <= today,
+        )
+        .order_by(Episode.season_number.asc(), Episode.episode_number.asc())
+    )
+    aired_eps = list(ep_res.scalars().all())
+    watched_ids = set(
+        (
+            await db.execute(
+                select(WatchHistory.episode_id).where(
+                    WatchHistory.user_id == user.id,
+                    WatchHistory.item_type == "episode",
+                    WatchHistory.episode_id.in_([e.id for e in aired_eps]),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    ) if aired_eps else set()
+
+    svc = HistoryService(db, user.id)
+    added = 0
+    for ep in aired_eps:
+        if ep.id in watched_ids:
+            continue
+        await svc.add_episode(ep, recompute=False)
+        added += 1
+
+    await db.execute(
+        delete(WatchlistItem).where(
+            WatchlistItem.user_id == user.id,
+            WatchlistItem.item_type == "show",
+            WatchlistItem.show_id == show.id,
+        )
+    )
+    progress = await svc.recompute_show_progress(show.id)
+    await db.commit()
+    return {
+        "added": added,
+        "show_id": show.id,
+        "progress_percent": progress.progress_percent,
+        "status": progress.status,
+    }
+
+
 @router.post("/movies/{movie_id}/watch")
 async def watch_movie(
     movie_id: int,

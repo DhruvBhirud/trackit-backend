@@ -109,6 +109,14 @@ async def test_catalog_import_and_watch_tracking(client: AsyncClient) -> None:
     assert w2.json()["progress_percent"] == 100.0
     assert w2.json()["status"] == "completed"
 
+    # Calling mark-all-watched on an already-completed show adds 0 duplicate plays
+    w_all_again = await client.post(
+        f"/api/v1/tracking/shows/{show['id']}/watch", headers=headers
+    )
+    assert w_all_again.status_code == 200
+    assert w_all_again.json()["added"] == 0
+    assert w_all_again.json()["progress_percent"] == 100.0
+
     # Movie import, watchlist, rating, stats
     movie_resp = await client.post("/api/v1/catalog/movies/278/import", headers=headers)
     assert movie_resp.status_code == 200
