@@ -29,6 +29,7 @@ from app.schemas import (
     PaginatedOut,
     PublicUserMovieOut,
     PublicUserShowOut,
+    RemoveFollowerOut,
     ShowOut,
     UnreadCountsOut,
     WatchlistItemOut,
@@ -412,6 +413,39 @@ async def unfollow_user(
         status="none",
         following=False,
         requested=False,
+        followers_count=followers_count,
+        following_count=following_count,
+    )
+
+
+@router.delete("/followers/{username}", response_model=RemoveFollowerOut)
+async def remove_follower(
+    username: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> RemoveFollowerOut:
+    follower = await _get_active_user_by_username(db, username)
+    res = await db.execute(
+        delete(UserFollow).where(
+            UserFollow.follower_id == follower.id,
+            UserFollow.following_id == user.id,
+        )
+    )
+    if (res.rowcount or 0) == 0:
+        raise HTTPException(status_code=404, detail="Follower not found")
+
+    await db.execute(
+        delete(Notification).where(
+            Notification.user_id == user.id,
+            Notification.actor_id == follower.id,
+            Notification.type.in_(["new_follower", "follow_request"]),
+        )
+    )
+    await db.commit()
+    followers_count, following_count = await _follow_counts(db, user.id)
+    return RemoveFollowerOut(
+        username=follower.username,
+        removed=True,
         followers_count=followers_count,
         following_count=following_count,
     )

@@ -295,6 +295,13 @@ class FollowStatusOut(BaseModel):
     following_count: int
 
 
+class RemoveFollowerOut(BaseModel):
+    username: str
+    removed: bool
+    followers_count: int
+    following_count: int
+
+
 class NotificationOut(BaseModel):
     id: int
     type: str  # "new_follower" | "follow_request" | "follow_request_accepted"

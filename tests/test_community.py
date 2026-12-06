@@ -214,3 +214,16 @@ async def test_private_profile_follow_requests_and_follow_back(client: AsyncClie
     read_res = await client.post("/api/v1/community/notifications/read", headers=bob_headers)
     assert read_res.status_code == 200
     assert read_res.json()["unread_count"] == 0
+
+    # Bob removes Alice as a follower -> Alice loses access to Bob's private library
+    rem_res = await client.delete(
+        "/api/v1/community/followers/alice_priv", headers=bob_headers
+    )
+    assert rem_res.status_code == 200
+    assert rem_res.json()["removed"] is True
+    assert rem_res.json()["followers_count"] == 0
+
+    denied_again = await client.get(
+        "/api/v1/community/users/bob_priv/movies", headers=alice_headers
+    )
+    assert denied_again.status_code == 403
