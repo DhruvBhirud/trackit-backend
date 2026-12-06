@@ -143,6 +143,10 @@ async def test_catalog_import_and_watch_tracking(client: AsyncClient) -> None:
     assert disc_tv.status_code == 200
     assert disc_tv.json()[0]["local_id"] == show["id"]
 
+    disc_all = await client.get("/api/v1/catalog/discover?media_type=all&category=trending")
+    assert disc_all.status_code == 200
+    assert {item["media_type"] for item in disc_all.json()} == {"movie", "tv"}
+
     wl_list = await client.get("/api/v1/tracking/watchlist", headers=headers)
     assert wl_list.status_code == 200
     assert len(wl_list.json()) == 0

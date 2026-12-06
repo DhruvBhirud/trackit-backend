@@ -109,12 +109,8 @@ async def search_catalog(
     return items
 
 
-@router.get("/discover", response_model=list[SearchResultItem])
-async def discover_catalog(
-    media_type: str = Query(default="movie", pattern=r"^(movie|tv)$"),
-    category: str = Query(default="trending", pattern=r"^(trending|popular)$"),
-    db: AsyncSession = Depends(get_db),
-    tmdb: TMDBClient = Depends(get_tmdb_client),
+async def _discover_for_type(
+    db: AsyncSession, tmdb: TMDBClient, media_type: str, category: str
 ) -> list[SearchResultItem]:
     raw_results: list[dict] = []
     if tmdb.is_configured:
@@ -192,6 +188,26 @@ async def discover_catalog(
         )
         for s in s_res.scalars().all()
     ]
+
+
+@router.get("/discover", response_model=list[SearchResultItem])
+async def discover_catalog(
+    media_type: str = Query(default="all", pattern=r"^(all|movie|tv)$"),
+    category: str = Query(default="trending", pattern=r"^(trending|popular)$"),
+    db: AsyncSession = Depends(get_db),
+    tmdb: TMDBClient = Depends(get_tmdb_client),
+) -> list[SearchResultItem]:
+    if media_type == "all":
+        movies = await _discover_for_type(db, tmdb, "movie", category)
+        shows = await _discover_for_type(db, tmdb, "tv", category)
+        combined: list[SearchResultItem] = []
+        for idx in range(max(len(movies), len(shows))):
+            if idx < len(shows):
+                combined.append(shows[idx])
+            if idx < len(movies):
+                combined.append(movies[idx])
+        return combined[:24]
+    return await _discover_for_type(db, tmdb, media_type, category)
 
 
 @router.post("/movies/{tmdb_id}/import", response_model=MovieOut)
