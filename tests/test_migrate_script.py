@@ -54,8 +54,8 @@ async def test_copy_database_and_truncate() -> None:
             await conn.execute(
                 User.__table__.insert().values(
                     id=1,
-                    username="dhruv",
-                    email="dhruv@example.com",
+                    username="testuser",
+                    email="user@example.com",
                     hashed_password="hash",
                 )
             )

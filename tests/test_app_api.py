@@ -5,10 +5,10 @@ async def _register_and_login(client: AsyncClient) -> tuple[str, dict]:
     resp = await client.post(
         "/api/v1/auth/register",
         json={
-            "username": "dhruv",
-            "email": "dhruv@example.com",
+            "username": "testuser",
+            "email": "user@example.com",
             "password": "StrongPassword123!",
-            "display_name": "Dhruv",
+            "display_name": "Test User",
         },
     )
     assert resp.status_code == 201
@@ -24,17 +24,17 @@ async def test_health(client: AsyncClient) -> None:
 
 async def test_auth_and_oauth_apps(client: AsyncClient) -> None:
     token, user = await _register_and_login(client)
-    assert user["username"] == "dhruv"
+    assert user["username"] == "testuser"
     headers = {"Authorization": f"Bearer {token}"}
 
     me_resp = await client.get("/api/v1/auth/me", headers=headers)
     assert me_resp.status_code == 200
-    assert me_resp.json()["email"] == "dhruv@example.com"
+    assert me_resp.json()["email"] == "user@example.com"
 
     # Login again
     login_resp = await client.post(
         "/api/v1/auth/login",
-        json={"identifier": "dhruv", "password": "StrongPassword123!"},
+        json={"identifier": "testuser", "password": "StrongPassword123!"},
     )
     assert login_resp.status_code == 200
 
