@@ -49,25 +49,75 @@ async def watch_episode(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, int | float | str]:
+    from datetime import date
+
     res = await db.execute(select(Episode).where(Episode.id == episode_id))
     episode = res.scalar_one_or_none()
     if episode is None:
         raise HTTPException(status_code=404, detail="Episode not found")
 
+    watched_at = body.watched_at if body else None
+    mark_prev_in_season = bool(body and body.mark_previous_in_season)
+    mark_prev_seasons = bool(body and body.mark_previous_seasons)
+
     svc = HistoryService(db, user.id)
-    entry = await svc.add_episode(episode, body.watched_at if body else None)
-    prog_res = await db.execute(
-        select(UserShowProgress).where(
-            UserShowProgress.user_id == user.id,
-            UserShowProgress.show_id == episode.show_id,
+    added = 0
+
+    if mark_prev_in_season or mark_prev_seasons:
+        today = date.today()
+        show_eps_res = await db.execute(
+            select(Episode)
+            .where(Episode.show_id == episode.show_id)
+            .order_by(Episode.season_number.asc(), Episode.episode_number.asc())
         )
-    )
-    progress = prog_res.scalar_one()
+        all_eps = list(show_eps_res.scalars().all())
+        to_catch_up: list[Episode] = []
+        for candidate in all_eps:
+            if candidate.id == episode.id:
+                continue
+            if candidate.air_date is not None and candidate.air_date > today:
+                continue
+            if (
+                mark_prev_seasons
+                and 0 < candidate.season_number < episode.season_number
+            ):
+                to_catch_up.append(candidate)
+            elif (
+                mark_prev_in_season
+                and candidate.season_number == episode.season_number
+                and candidate.episode_number < episode.episode_number
+            ):
+                to_catch_up.append(candidate)
+
+        if to_catch_up:
+            already_watched = set(
+                (
+                    await db.execute(
+                        select(WatchHistory.episode_id).where(
+                            WatchHistory.user_id == user.id,
+                            WatchHistory.item_type == "episode",
+                            WatchHistory.episode_id.in_([e.id for e in to_catch_up]),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for ep_item in to_catch_up:
+                if ep_item.id in already_watched:
+                    continue
+                await svc.add_episode(ep_item, watched_at, recompute=False)
+                added += 1
+
+    entry = await svc.add_episode(episode, watched_at, recompute=False)
+    added += 1
+    progress = await svc.recompute_show_progress(episode.show_id)
     await db.commit()
     return {
         "history_id": entry.id,
         "episode_id": episode.id,
         "show_id": episode.show_id,
+        "added": added,
         "progress_percent": progress.progress_percent,
         "status": progress.status,
     }

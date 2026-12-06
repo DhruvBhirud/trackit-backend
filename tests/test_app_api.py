@@ -260,3 +260,42 @@ async def test_catalog_import_and_watch_tracking(client: AsyncClient) -> None:
     )
     assert movie_wp.status_code == 200
     assert movie_wp.json()["rent"][0]["provider_name"] == "Amazon Video"
+
+
+async def test_episode_watch_catchup_options(client: AsyncClient) -> None:
+    token, _ = await _register_and_login(client)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    show = (
+        await client.post("/api/v1/catalog/shows/1400/import", headers=headers)
+    ).json()
+    s1 = [s for s in show["seasons"] if s["tmdb_season_number"] == 1][0]
+    s2 = [s for s in show["seasons"] if s["tmdb_season_number"] == 2][0]
+
+    # Mark S1E1 already watched so catch-up doesn't double-count it
+    await client.post(
+        f"/api/v1/tracking/episodes/{s1['episodes'][0]['id']}/watch", headers=headers
+    )
+
+    # Mark S2E2 with previous episodes in season 2 ONLY -> S2E1 + S2E2 (2 added, total 3/4 = 75%)
+    w_s2 = await client.post(
+        f"/api/v1/tracking/episodes/{s2['episodes'][1]['id']}/watch",
+        headers=headers,
+        json={"mark_previous_in_season": True, "mark_previous_seasons": False},
+    )
+    assert w_s2.status_code == 200
+    assert w_s2.json()["added"] == 2
+    assert w_s2.json()["progress_percent"] == 75.0
+
+    # Unwatch S2E2, then mark S2E2 with previous season too -> fills S1E2 as well (100%)
+    await client.delete(
+        f"/api/v1/tracking/episodes/{s2['episodes'][1]['id']}/watch", headers=headers
+    )
+    w_all = await client.post(
+        f"/api/v1/tracking/episodes/{s2['episodes'][1]['id']}/watch",
+        headers=headers,
+        json={"mark_previous_in_season": True, "mark_previous_seasons": True},
+    )
+    assert w_all.status_code == 200
+    assert w_all.json()["added"] == 2  # S1E2 + S2E2 (S1E1 and S2E1 skipped cleanly)
+    assert w_all.json()["progress_percent"] == 100.0

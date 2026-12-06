@@ -114,6 +114,23 @@ class MockTMDBClient(TMDBClient):
                     {"season_number": 1},
                 ],
             }
+        if tmdb_id == 1400:
+            return {
+                "id": 1400,
+                "name": "CatchUp Series",
+                "overview": "Multi-season series for catch-up test.",
+                "poster_path": "/catchup.jpg",
+                "backdrop_path": "",
+                "status": "Returning Series",
+                "number_of_episodes": 4,
+                "episode_run_time": [45],
+                "first_air_date": "2020-01-01",
+                "external_ids": {"imdb_id": None, "tvdb_id": None},
+                "seasons": [
+                    {"season_number": 1},
+                    {"season_number": 2},
+                ],
+            }
         raise TMDBError("Not found")
 
     async def get_season(self, tmdb_id: int, season_number: int) -> dict[str, Any]:
@@ -160,6 +177,50 @@ class MockTMDBClient(TMDBClient):
                         "name": "Unaired Future Episode",
                         "air_date": "2099-01-01",
                         "runtime": 55,
+                    },
+                ],
+            }
+        if tmdb_id == 1400 and season_number == 1:
+            return {
+                "season_number": 1,
+                "name": "Season 1",
+                "air_date": "2020-01-01",
+                "episodes": [
+                    {
+                        "id": 70001,
+                        "episode_number": 1,
+                        "name": "Pilot",
+                        "air_date": "2020-01-01",
+                        "runtime": 45,
+                    },
+                    {
+                        "id": 70002,
+                        "episode_number": 2,
+                        "name": "Second",
+                        "air_date": "2020-01-08",
+                        "runtime": 45,
+                    },
+                ],
+            }
+        if tmdb_id == 1400 and season_number == 2:
+            return {
+                "season_number": 2,
+                "name": "Season 2",
+                "air_date": "2021-01-01",
+                "episodes": [
+                    {
+                        "id": 70003,
+                        "episode_number": 1,
+                        "name": "S2 Start",
+                        "air_date": "2021-01-01",
+                        "runtime": 45,
+                    },
+                    {
+                        "id": 70004,
+                        "episode_number": 2,
+                        "name": "S2 Next",
+                        "air_date": "2021-01-08",
+                        "runtime": 45,
                     },
                 ],
             }

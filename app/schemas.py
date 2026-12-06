@@ -220,6 +220,8 @@ class MyMovieItemOut(BaseModel):
 
 class WatchEpisodeIn(BaseModel):
     watched_at: datetime | None = None
+    mark_previous_in_season: bool = False
+    mark_previous_seasons: bool = False
 
 
 class WatchMovieIn(BaseModel):
