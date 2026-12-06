@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -8,6 +8,7 @@ from app.deps import get_current_user, get_optional_user
 from app.models import (
     Episode,
     Movie,
+    Notification,
     Rating,
     Show,
     User,
@@ -23,10 +24,13 @@ from app.schemas import (
     EpisodeOut,
     FollowStatusOut,
     MovieOut,
+    NotificationOut,
+    NotificationPageOut,
     PaginatedOut,
     PublicUserMovieOut,
     PublicUserShowOut,
     ShowOut,
+    UnreadCountsOut,
     WatchlistItemOut,
     build_paginated,
 )
@@ -45,6 +49,31 @@ async def _get_active_user_by_username(db: AsyncSession, username: str) -> User:
     return target
 
 
+async def _ensure_can_view_user(
+    db: AsyncSession, target: User, viewer: User | None
+) -> None:
+    if not target.is_private:
+        return
+    if viewer is not None and viewer.id == target.id:
+        return
+    if viewer is not None:
+        accepted = (
+            await db.execute(
+                select(UserFollow.id).where(
+                    UserFollow.follower_id == viewer.id,
+                    UserFollow.following_id == target.id,
+                    UserFollow.status == "accepted",
+                )
+            )
+        ).scalar_one_or_none()
+        if accepted is not None:
+            return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="This account is private. Send a follow request to view their library.",
+    )
+
+
 async def _build_user_summaries(
     db: AsyncSession, users: list[User], viewer: User | None
 ) -> list[CommunityUserSummaryOut]:
@@ -57,7 +86,10 @@ async def _build_user_summaries(
         for row in (
             await db.execute(
                 select(UserFollow.following_id, func.count(UserFollow.id))
-                .where(UserFollow.following_id.in_(user_ids))
+                .where(
+                    UserFollow.following_id.in_(user_ids),
+                    UserFollow.status == "accepted",
+                )
                 .group_by(UserFollow.following_id)
             )
         ).all()
@@ -67,111 +99,140 @@ async def _build_user_summaries(
         for row in (
             await db.execute(
                 select(UserFollow.follower_id, func.count(UserFollow.id))
-                .where(UserFollow.follower_id.in_(user_ids))
+                .where(
+                    UserFollow.follower_id.in_(user_ids),
+                    UserFollow.status == "accepted",
+                )
                 .group_by(UserFollow.follower_id)
             )
         ).all()
     }
 
     is_following_set: set[int] = set()
+    follow_requested_set: set[int] = set()
     follows_you_set: set[int] = set()
+    incoming_request_set: set[int] = set()
+
     if viewer is not None:
-        is_following_set = set(
-            (
-                await db.execute(
-                    select(UserFollow.following_id).where(
-                        UserFollow.follower_id == viewer.id,
-                        UserFollow.following_id.in_(user_ids),
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-        follows_you_set = set(
-            (
-                await db.execute(
-                    select(UserFollow.follower_id).where(
-                        UserFollow.following_id == viewer.id,
-                        UserFollow.follower_id.in_(user_ids),
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-
-    movies_watched_map = {
-        row[0]: int(row[1])
-        for row in (
+        outgoing_rows = (
             await db.execute(
-                select(WatchHistory.user_id, func.count(func.distinct(WatchHistory.movie_id)))
-                .where(
-                    WatchHistory.user_id.in_(user_ids),
-                    WatchHistory.item_type == "movie",
-                    WatchHistory.movie_id.is_not(None),
+                select(UserFollow.following_id, UserFollow.status).where(
+                    UserFollow.follower_id == viewer.id,
+                    UserFollow.following_id.in_(user_ids),
                 )
-                .group_by(WatchHistory.user_id)
             )
         ).all()
-    }
-    episodes_watched_map = {
-        row[0]: int(row[1])
-        for row in (
+        for uid, st in outgoing_rows:
+            if st == "accepted":
+                is_following_set.add(uid)
+            elif st == "pending":
+                follow_requested_set.add(uid)
+
+        incoming_rows = (
             await db.execute(
-                select(WatchHistory.user_id, func.count(WatchHistory.id))
-                .where(
-                    WatchHistory.user_id.in_(user_ids),
-                    WatchHistory.item_type == "episode",
+                select(UserFollow.follower_id, UserFollow.status).where(
+                    UserFollow.following_id == viewer.id,
+                    UserFollow.follower_id.in_(user_ids),
                 )
-                .group_by(WatchHistory.user_id)
             )
         ).all()
-    }
+        for uid, st in incoming_rows:
+            if st == "accepted":
+                follows_you_set.add(uid)
+            elif st == "pending":
+                incoming_request_set.add(uid)
 
+    visible_ids = [
+        u.id
+        for u in users
+        if (not u.is_private)
+        or (viewer is not None and u.id == viewer.id)
+        or (u.id in is_following_set)
+    ]
+
+    movies_watched_map: dict[int, int] = {}
+    episodes_watched_map: dict[int, int] = {}
     shows_watching_map: dict[int, int] = {}
     shows_completed_map: dict[int, int] = {}
-    prog_rows = (
-        await db.execute(
-            select(
-                UserShowProgress.user_id,
-                UserShowProgress.status,
-                func.count(UserShowProgress.id),
-            )
-            .where(UserShowProgress.user_id.in_(user_ids))
-            .group_by(UserShowProgress.user_id, UserShowProgress.status)
-        )
-    ).all()
-    for uid, st, cnt in prog_rows:
-        if st == "watching":
-            shows_watching_map[uid] = int(cnt)
-        elif st == "completed":
-            shows_completed_map[uid] = int(cnt)
+    watchlist_map: dict[int, int] = {}
 
-    watchlist_map = {
-        row[0]: int(row[1])
-        for row in (
-            await db.execute(
-                select(WatchlistItem.user_id, func.count(WatchlistItem.id))
-                .where(
-                    WatchlistItem.user_id.in_(user_ids),
-                    WatchlistItem.item_type.in_(["movie", "show"]),
+    if visible_ids:
+        movies_watched_map = {
+            row[0]: int(row[1])
+            for row in (
+                await db.execute(
+                    select(
+                        WatchHistory.user_id, func.count(func.distinct(WatchHistory.movie_id))
+                    )
+                    .where(
+                        WatchHistory.user_id.in_(visible_ids),
+                        WatchHistory.item_type == "movie",
+                        WatchHistory.movie_id.is_not(None),
+                    )
+                    .group_by(WatchHistory.user_id)
                 )
-                .group_by(WatchlistItem.user_id)
+            ).all()
+        }
+        episodes_watched_map = {
+            row[0]: int(row[1])
+            for row in (
+                await db.execute(
+                    select(WatchHistory.user_id, func.count(WatchHistory.id))
+                    .where(
+                        WatchHistory.user_id.in_(visible_ids),
+                        WatchHistory.item_type == "episode",
+                    )
+                    .group_by(WatchHistory.user_id)
+                )
+            ).all()
+        }
+
+        prog_rows = (
+            await db.execute(
+                select(
+                    UserShowProgress.user_id,
+                    UserShowProgress.status,
+                    func.count(UserShowProgress.id),
+                )
+                .where(UserShowProgress.user_id.in_(visible_ids))
+                .group_by(UserShowProgress.user_id, UserShowProgress.status)
             )
         ).all()
-    }
+        for uid, st, cnt in prog_rows:
+            if st == "watching":
+                shows_watching_map[uid] = int(cnt)
+            elif st == "completed":
+                shows_completed_map[uid] = int(cnt)
 
+        watchlist_map = {
+            row[0]: int(row[1])
+            for row in (
+                await db.execute(
+                    select(WatchlistItem.user_id, func.count(WatchlistItem.id))
+                    .where(
+                        WatchlistItem.user_id.in_(visible_ids),
+                        WatchlistItem.item_type.in_(["movie", "show"]),
+                    )
+                    .group_by(WatchlistItem.user_id)
+                )
+            ).all()
+        }
+
+    visible_set = set(visible_ids)
     return [
         CommunityUserSummaryOut(
             id=u.id,
             username=u.username,
             display_name=u.display_name,
             created_at=u.created_at,
+            is_private=u.is_private,
+            can_view_library=u.id in visible_set,
             followers_count=followers_map.get(u.id, 0),
             following_count=following_map.get(u.id, 0),
             is_following=u.id in is_following_set,
+            follow_requested=u.id in follow_requested_set,
             follows_you=u.id in follows_you_set,
+            incoming_request_pending=u.id in incoming_request_set,
             movies_watched=movies_watched_map.get(u.id, 0),
             episodes_watched=episodes_watched_map.get(u.id, 0),
             shows_watching=shows_watching_map.get(u.id, 0),
@@ -203,11 +264,15 @@ async def list_community_users(
     count_stmt = select(func.count(User.id)).where(User.is_active.is_(True))
 
     if filter_mode == "following" and viewer is not None:
-        subq = select(UserFollow.following_id).where(UserFollow.follower_id == viewer.id)
+        subq = select(UserFollow.following_id).where(
+            UserFollow.follower_id == viewer.id, UserFollow.status == "accepted"
+        )
         stmt = stmt.where(User.id.in_(subq))
         count_stmt = count_stmt.where(User.id.in_(subq))
     elif filter_mode == "followers" and viewer is not None:
-        subq = select(UserFollow.follower_id).where(UserFollow.following_id == viewer.id)
+        subq = select(UserFollow.follower_id).where(
+            UserFollow.following_id == viewer.id, UserFollow.status == "accepted"
+        )
         stmt = stmt.where(User.id.in_(subq))
         count_stmt = count_stmt.where(User.id.in_(subq))
 
@@ -249,7 +314,8 @@ async def _follow_counts(db: AsyncSession, target_user_id: int) -> tuple[int, in
         (
             await db.execute(
                 select(func.count(UserFollow.id)).where(
-                    UserFollow.following_id == target_user_id
+                    UserFollow.following_id == target_user_id,
+                    UserFollow.status == "accepted",
                 )
             )
         ).scalar_one()
@@ -259,7 +325,8 @@ async def _follow_counts(db: AsyncSession, target_user_id: int) -> tuple[int, in
         (
             await db.execute(
                 select(func.count(UserFollow.id)).where(
-                    UserFollow.follower_id == target_user_id
+                    UserFollow.follower_id == target_user_id,
+                    UserFollow.status == "accepted",
                 )
             )
         ).scalar_one()
@@ -286,14 +353,32 @@ async def follow_user(
             )
         )
     ).scalar_one_or_none()
+
     if existing is None:
-        db.add(UserFollow(follower_id=user.id, following_id=target.id))
+        desired_status = "pending" if target.is_private else "accepted"
+        existing = UserFollow(
+            follower_id=user.id,
+            following_id=target.id,
+            status=desired_status,
+        )
+        db.add(existing)
+        notif_type = "follow_request" if target.is_private else "new_follower"
+        db.add(
+            Notification(
+                user_id=target.id,
+                actor_id=user.id,
+                type=notif_type,
+                is_read=False,
+            )
+        )
         await db.commit()
 
     followers_count, following_count = await _follow_counts(db, target.id)
     return FollowStatusOut(
         username=target.username,
-        following=True,
+        status=existing.status,
+        following=existing.status == "accepted",
+        requested=existing.status == "pending",
         followers_count=followers_count,
         following_count=following_count,
     )
@@ -312,13 +397,275 @@ async def unfollow_user(
             UserFollow.following_id == target.id,
         )
     )
+    # If cancelling an unanswered private follow request, also clear that follow_request notice
+    await db.execute(
+        delete(Notification).where(
+            Notification.user_id == target.id,
+            Notification.actor_id == user.id,
+            Notification.type == "follow_request",
+        )
+    )
     await db.commit()
     followers_count, following_count = await _follow_counts(db, target.id)
     return FollowStatusOut(
         username=target.username,
+        status="none",
         following=False,
+        requested=False,
         followers_count=followers_count,
         following_count=following_count,
+    )
+
+
+@router.get("/follow-requests", response_model=PaginatedOut[CommunityUserSummaryOut])
+async def list_follow_requests(
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=20, ge=1, le=50),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> PaginatedOut[CommunityUserSummaryOut]:
+    total = int(
+        (
+            await db.execute(
+                select(func.count(UserFollow.id))
+                .join(User, UserFollow.follower_id == User.id)
+                .where(
+                    UserFollow.following_id == user.id,
+                    UserFollow.status == "pending",
+                    User.is_active.is_(True),
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    rows = list(
+        (
+            await db.execute(
+                select(User)
+                .join(UserFollow, UserFollow.follower_id == User.id)
+                .where(
+                    UserFollow.following_id == user.id,
+                    UserFollow.status == "pending",
+                    User.is_active.is_(True),
+                )
+                .order_by(UserFollow.created_at.desc())
+                .offset((page - 1) * limit)
+                .limit(limit)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    items = await _build_user_summaries(db, rows, user)
+    return build_paginated(items, total=total, page=page, limit=limit)
+
+
+@router.post("/follow-requests/{username}/accept", response_model=FollowStatusOut)
+async def accept_follow_request(
+    username: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> FollowStatusOut:
+    requester = await _get_active_user_by_username(db, username)
+    req_row = (
+        await db.execute(
+            select(UserFollow).where(
+                UserFollow.follower_id == requester.id,
+                UserFollow.following_id == user.id,
+                UserFollow.status == "pending",
+            )
+        )
+    ).scalar_one_or_none()
+    if req_row is None:
+        raise HTTPException(status_code=404, detail="Pending follow request not found")
+
+    req_row.status = "accepted"
+    # Update incoming follow_request notifications -> new_follower (read), and notify requester
+    await db.execute(
+        update(Notification)
+        .where(
+            Notification.user_id == user.id,
+            Notification.actor_id == requester.id,
+            Notification.type == "follow_request",
+        )
+        .values(type="new_follower", is_read=True)
+    )
+    db.add(
+        Notification(
+            user_id=requester.id,
+            actor_id=user.id,
+            type="follow_request_accepted",
+            is_read=False,
+        )
+    )
+    await db.commit()
+
+    viewer_follows_back = (
+        await db.execute(
+            select(UserFollow.status).where(
+                UserFollow.follower_id == user.id,
+                UserFollow.following_id == requester.id,
+            )
+        )
+    ).scalar_one_or_none()
+    followers_count, following_count = await _follow_counts(db, requester.id)
+    return FollowStatusOut(
+        username=requester.username,
+        status=viewer_follows_back or "none",
+        following=viewer_follows_back == "accepted",
+        requested=viewer_follows_back == "pending",
+        followers_count=followers_count,
+        following_count=following_count,
+    )
+
+
+@router.post("/follow-requests/{username}/decline", response_model=dict[str, str])
+async def decline_follow_request(
+    username: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    requester = await _get_active_user_by_username(db, username)
+    res = await db.execute(
+        delete(UserFollow).where(
+            UserFollow.follower_id == requester.id,
+            UserFollow.following_id == user.id,
+            UserFollow.status == "pending",
+        )
+    )
+    if (res.rowcount or 0) == 0:
+        raise HTTPException(status_code=404, detail="Pending follow request not found")
+
+    await db.execute(
+        delete(Notification).where(
+            Notification.user_id == user.id,
+            Notification.actor_id == requester.id,
+            Notification.type == "follow_request",
+        )
+    )
+    await db.commit()
+    return {"status": "declined"}
+
+
+async def _unread_and_pending_counts(db: AsyncSession, user_id: int) -> tuple[int, int]:
+    unread_count = int(
+        (
+            await db.execute(
+                select(func.count(Notification.id)).where(
+                    Notification.user_id == user_id, Notification.is_read.is_(False)
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    pending_count = int(
+        (
+            await db.execute(
+                select(func.count(UserFollow.id))
+                .join(User, UserFollow.follower_id == User.id)
+                .where(
+                    UserFollow.following_id == user_id,
+                    UserFollow.status == "pending",
+                    User.is_active.is_(True),
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    return unread_count, pending_count
+
+
+@router.get("/notifications/unread-count", response_model=UnreadCountsOut)
+async def get_unread_counts(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> UnreadCountsOut:
+    unread_count, pending_count = await _unread_and_pending_counts(db, user.id)
+    return UnreadCountsOut(
+        unread_count=unread_count, pending_requests_count=pending_count
+    )
+
+
+@router.get("/notifications", response_model=NotificationPageOut)
+async def list_notifications(
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=20, ge=1, le=50),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> NotificationPageOut:
+    total = int(
+        (
+            await db.execute(
+                select(func.count(Notification.id)).where(Notification.user_id == user.id)
+            )
+        ).scalar_one()
+        or 0
+    )
+    rows = list(
+        (
+            await db.execute(
+                select(Notification)
+                .where(Notification.user_id == user.id)
+                .order_by(Notification.created_at.desc(), Notification.id.desc())
+                .offset((page - 1) * limit)
+                .limit(limit)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    actor_ids = sorted({n.actor_id for n in rows if n.actor_id is not None})
+    actor_summaries: dict[int, CommunityUserSummaryOut] = {}
+    if actor_ids:
+        actors = list(
+            (
+                await db.execute(
+                    select(User).where(User.id.in_(actor_ids), User.is_active.is_(True))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for summary in await _build_user_summaries(db, actors, user):
+            actor_summaries[summary.id] = summary
+
+    items = [
+        NotificationOut(
+            id=n.id,
+            type=n.type,
+            is_read=n.is_read,
+            created_at=n.created_at,
+            actor=actor_summaries.get(n.actor_id) if n.actor_id is not None else None,
+        )
+        for n in rows
+    ]
+    unread_count, pending_count = await _unread_and_pending_counts(db, user.id)
+    base = build_paginated(items, total=total, page=page, limit=limit)
+    return NotificationPageOut(
+        **base.model_dump(),
+        unread_count=unread_count,
+        pending_requests_count=pending_count,
+    )
+
+
+@router.post("/notifications/read", response_model=UnreadCountsOut)
+async def mark_notifications_read(
+    notification_id: int | None = Query(default=None, ge=1),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> UnreadCountsOut:
+    stmt = (
+        update(Notification)
+        .where(Notification.user_id == user.id, Notification.is_read.is_(False))
+        .values(is_read=True)
+    )
+    if notification_id is not None:
+        stmt = stmt.where(Notification.id == notification_id)
+    await db.execute(stmt)
+    await db.commit()
+    unread_count, pending_count = await _unread_and_pending_counts(db, user.id)
+    return UnreadCountsOut(
+        unread_count=unread_count, pending_requests_count=pending_count
     )
 
 
@@ -331,12 +678,18 @@ async def list_user_followers(
     db: AsyncSession = Depends(get_db),
 ) -> PaginatedOut[CommunityUserSummaryOut]:
     target = await _get_active_user_by_username(db, username)
+    await _ensure_can_view_user(db, target, viewer)
+
     total = int(
         (
             await db.execute(
                 select(func.count(UserFollow.id))
                 .join(User, UserFollow.follower_id == User.id)
-                .where(UserFollow.following_id == target.id, User.is_active.is_(True))
+                .where(
+                    UserFollow.following_id == target.id,
+                    UserFollow.status == "accepted",
+                    User.is_active.is_(True),
+                )
             )
         ).scalar_one()
         or 0
@@ -346,7 +699,11 @@ async def list_user_followers(
             await db.execute(
                 select(User)
                 .join(UserFollow, UserFollow.follower_id == User.id)
-                .where(UserFollow.following_id == target.id, User.is_active.is_(True))
+                .where(
+                    UserFollow.following_id == target.id,
+                    UserFollow.status == "accepted",
+                    User.is_active.is_(True),
+                )
                 .order_by(UserFollow.created_at.desc())
                 .offset((page - 1) * limit)
                 .limit(limit)
@@ -368,12 +725,18 @@ async def list_user_following(
     db: AsyncSession = Depends(get_db),
 ) -> PaginatedOut[CommunityUserSummaryOut]:
     target = await _get_active_user_by_username(db, username)
+    await _ensure_can_view_user(db, target, viewer)
+
     total = int(
         (
             await db.execute(
                 select(func.count(UserFollow.id))
                 .join(User, UserFollow.following_id == User.id)
-                .where(UserFollow.follower_id == target.id, User.is_active.is_(True))
+                .where(
+                    UserFollow.follower_id == target.id,
+                    UserFollow.status == "accepted",
+                    User.is_active.is_(True),
+                )
             )
         ).scalar_one()
         or 0
@@ -383,7 +746,11 @@ async def list_user_following(
             await db.execute(
                 select(User)
                 .join(UserFollow, UserFollow.following_id == User.id)
-                .where(UserFollow.follower_id == target.id, User.is_active.is_(True))
+                .where(
+                    UserFollow.follower_id == target.id,
+                    UserFollow.status == "accepted",
+                    User.is_active.is_(True),
+                )
                 .order_by(UserFollow.created_at.desc())
                 .offset((page - 1) * limit)
                 .limit(limit)
@@ -405,9 +772,11 @@ async def list_user_shows(
     q: str | None = Query(default=None, max_length=120),
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=18, ge=1, le=50),
+    viewer: User | None = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ) -> PaginatedOut[PublicUserShowOut]:
     target = await _get_active_user_by_username(db, username)
+    await _ensure_can_view_user(db, target, viewer)
 
     stmt = (
         select(UserShowProgress)
@@ -484,9 +853,11 @@ async def list_user_movies(
     q: str | None = Query(default=None, max_length=120),
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=18, ge=1, le=50),
+    viewer: User | None = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ) -> PaginatedOut[PublicUserMovieOut]:
     target = await _get_active_user_by_username(db, username)
+    await _ensure_can_view_user(db, target, viewer)
 
     base_where = [
         WatchHistory.user_id == target.id,
@@ -558,9 +929,11 @@ async def list_user_watchlist(
     item_type: str | None = Query(default=None, pattern=r"^(movie|show)$"),
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=18, ge=1, le=50),
+    viewer: User | None = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ) -> PaginatedOut[WatchlistItemOut]:
     target = await _get_active_user_by_username(db, username)
+    await _ensure_can_view_user(db, target, viewer)
 
     stmt = (
         select(WatchlistItem)
@@ -615,7 +988,10 @@ async def get_following_feed(
     following_ids = list(
         (
             await db.execute(
-                select(UserFollow.following_id).where(UserFollow.follower_id == user.id)
+                select(UserFollow.following_id).where(
+                    UserFollow.follower_id == user.id,
+                    UserFollow.status == "accepted",
+                )
             )
         )
         .scalars()

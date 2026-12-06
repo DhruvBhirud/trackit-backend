@@ -34,6 +34,7 @@ class User(Base):
     timezone: Mapped[str] = mapped_column(String(64), default="UTC")
     date_format: Mapped[str] = mapped_column(String(16), default="mdy")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    is_private: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     oauth_clients: Mapped[list["OAuthClient"]] = relationship(
@@ -52,7 +53,27 @@ class UserFollow(Base):
     following_id: Mapped[int] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), index=True
     )
+    status: Mapped[str] = mapped_column(
+        String(16), default="accepted", index=True
+    )  # "pending" | "accepted"
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Notification(Base):
+    __tablename__ = "notifications"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    actor_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    type: Mapped[str] = mapped_column(
+        String(32), index=True
+    )  # "new_follower" | "follow_request" | "follow_request_accepted"
+    is_read: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, index=True
+    )
 
 
 class Movie(Base):

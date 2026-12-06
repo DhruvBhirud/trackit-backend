@@ -1,11 +1,11 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
 from app.deps import get_current_user
-from app.models import OAuthClient, OAuthDeviceCode, User, utcnow
+from app.models import Notification, OAuthClient, OAuthDeviceCode, User, UserFollow, utcnow
 from app.schemas import (
     AuthTokenOut,
     OAuthClientCreatedOut,
@@ -14,6 +14,7 @@ from app.schemas import (
     PaginatedOut,
     UserLoginIn,
     UserOut,
+    UserProfileUpdateIn,
     UserRegisterIn,
     build_paginated,
 )
@@ -81,6 +82,57 @@ async def login(body: UserLoginIn, db: AsyncSession = Depends(get_db)) -> AuthTo
 
 @router.get("/me", response_model=UserOut)
 async def me(user: User = Depends(get_current_user)) -> UserOut:
+    return UserOut.model_validate(user)
+
+
+@router.patch("/me", response_model=UserOut)
+async def update_me(
+    body: UserProfileUpdateIn,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> UserOut:
+    if body.display_name is not None:
+        user.display_name = body.display_name.strip()
+
+    became_public = False
+    if body.is_private is not None and body.is_private != user.is_private:
+        became_public = user.is_private and not body.is_private
+        user.is_private = body.is_private
+
+    if became_public:
+        pending_followers = list(
+            (
+                await db.execute(
+                    select(UserFollow.follower_id).where(
+                        UserFollow.following_id == user.id,
+                        UserFollow.status == "pending",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if pending_followers:
+            await db.execute(
+                update(UserFollow)
+                .where(
+                    UserFollow.following_id == user.id,
+                    UserFollow.status == "pending",
+                )
+                .values(status="accepted")
+            )
+            await db.execute(
+                update(Notification)
+                .where(
+                    Notification.user_id == user.id,
+                    Notification.type == "follow_request",
+                    Notification.actor_id.in_(pending_followers),
+                )
+                .values(type="new_follower")
+            )
+
+    await db.commit()
+    await db.refresh(user)
     return UserOut.model_validate(user)
 
 

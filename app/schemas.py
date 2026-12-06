@@ -52,7 +52,13 @@ class UserOut(BaseModel):
     display_name: str
     timezone: str
     date_format: str
+    is_private: bool = False
     created_at: datetime
+
+
+class UserProfileUpdateIn(BaseModel):
+    display_name: str | None = Field(default=None, max_length=120)
+    is_private: bool | None = None
 
 
 class AuthTokenOut(BaseModel):
@@ -265,10 +271,14 @@ class CommunityUserSummaryOut(BaseModel):
     username: str
     display_name: str
     created_at: datetime
+    is_private: bool = False
+    can_view_library: bool = True
     followers_count: int = 0
     following_count: int = 0
     is_following: bool = False
+    follow_requested: bool = False
     follows_you: bool = False
+    incoming_request_pending: bool = False
     movies_watched: int = 0
     episodes_watched: int = 0
     shows_watching: int = 0
@@ -278,9 +288,29 @@ class CommunityUserSummaryOut(BaseModel):
 
 class FollowStatusOut(BaseModel):
     username: str
+    status: str  # "none" | "pending" | "accepted"
     following: bool
+    requested: bool
     followers_count: int
     following_count: int
+
+
+class NotificationOut(BaseModel):
+    id: int
+    type: str  # "new_follower" | "follow_request" | "follow_request_accepted"
+    is_read: bool
+    created_at: datetime
+    actor: CommunityUserSummaryOut | None = None
+
+
+class NotificationPageOut(PaginatedOut[NotificationOut]):
+    unread_count: int = 0
+    pending_requests_count: int = 0
+
+
+class UnreadCountsOut(BaseModel):
+    unread_count: int = 0
+    pending_requests_count: int = 0
 
 
 class PublicUserShowOut(BaseModel):
