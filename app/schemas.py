@@ -86,12 +86,36 @@ class UserOut(BaseModel):
     timezone: str
     date_format: str
     is_private: bool = False
+    has_custom_tmdb_api_key: bool = False
+    tmdb_api_key_masked: str | None = None
     created_at: datetime
 
 
 class UserProfileUpdateIn(BaseModel):
     display_name: str | None = Field(default=None, max_length=120)
     is_private: bool | None = None
+    tmdb_api_key: str | None = Field(default=None, max_length=512)
+
+    @field_validator("tmdb_api_key", mode="before")
+    @classmethod
+    def _clean_tmdb_api_key(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped.lower().startswith("bearer "):
+                stripped = stripped[7:].strip()
+            return stripped or None
+        return value
+
+
+class TMDBKeyTestIn(BaseModel):
+    api_key: str | None = Field(default=None, max_length=512)
+
+
+class TMDBKeyTestOut(BaseModel):
+    valid: bool
+    detail: str
 
 
 class AuthTokenOut(BaseModel):

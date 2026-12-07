@@ -37,6 +37,7 @@ class User(Base):
     date_format: Mapped[str] = mapped_column(String(16), default="mdy")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     is_private: Mapped[bool] = mapped_column(Boolean, default=False)
+    tmdb_api_key: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     oauth_clients: Mapped[list["OAuthClient"]] = relationship(

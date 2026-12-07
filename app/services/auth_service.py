@@ -1,8 +1,10 @@
+import base64
 import hashlib
 import secrets
 from datetime import UTC, datetime, timedelta
 
 import bcrypt
+from cryptography.fernet import Fernet, InvalidToken
 from jose import JWTError, jwt
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,6 +34,34 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 
 def hash_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def _secret_fernet() -> Fernet:
+    key = base64.urlsafe_b64encode(
+        hashlib.sha256(get_settings().secret_key.encode("utf-8")).digest()
+    )
+    return Fernet(key)
+
+
+def encrypt_user_secret(raw_value: str) -> str:
+    return _secret_fernet().encrypt(raw_value.encode("utf-8")).decode("utf-8")
+
+
+def decrypt_user_secret(encrypted: str | None) -> str | None:
+    if not encrypted:
+        return None
+    try:
+        return _secret_fernet().decrypt(encrypted.encode("utf-8")).decode("utf-8")
+    except InvalidToken:
+        return None
+
+
+def mask_user_secret(raw_value: str | None) -> str | None:
+    if not raw_value:
+        return None
+    if len(raw_value) <= 4:
+        return "••••"
+    return f"••••{raw_value[-4:]}"
 
 
 def ensure_utc(dt: datetime | None) -> datetime | None:

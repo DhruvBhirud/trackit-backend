@@ -414,3 +414,132 @@ async def test_smart_category_search_and_discover_filters(client: AsyncClient) -
     assert up_search.status_code == 200
     assert up_search.json()["items"][0]["title"] == "Future Blockbuster"
     assert up_search.json()["items"][0]["release_date"] == "2027-07-16"
+
+
+async def test_user_custom_tmdb_api_key_and_fallback(
+    client: AsyncClient, db_session
+) -> None:
+    import httpx
+    from starlette.requests import Request
+
+    from app.config import get_settings
+    from app.deps import get_tmdb_client
+    from app.services.tmdb_client import TMDBClient, TMDBError
+
+    token, user = await _register_and_login(client)
+    headers = {"Authorization": f"Bearer {token}"}
+    assert user["has_custom_tmdb_api_key"] is False
+    assert user["tmdb_api_key_masked"] is None
+
+    # Save custom TMDB key -> masked in response, encrypted in DB
+    save_resp = await client.patch(
+        "/api/v1/auth/me",
+        headers=headers,
+        json={"tmdb_api_key": "  user_key_abcd9876  "},
+    )
+    assert save_resp.status_code == 200
+    saved = save_resp.json()
+    assert saved["has_custom_tmdb_api_key"] is True
+    assert saved["tmdb_api_key_masked"] == "••••9876"
+
+    # Unrelated PATCH /auth/me preserves the custom key
+    patch_name = await client.patch(
+        "/api/v1/auth/me",
+        headers=headers,
+        json={"display_name": "Updated Name"},
+    )
+    assert patch_name.status_code == 200
+    assert patch_name.json()["display_name"] == "Updated Name"
+    assert patch_name.json()["has_custom_tmdb_api_key"] is True
+    assert patch_name.json()["tmdb_api_key_masked"] == "••••9876"
+
+    # Verify dependency builds per-user TMDBClient with main server fallback
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/api/v1/catalog/search",
+        "headers": [(b"authorization", f"Bearer {token}".encode())],
+    }
+    req = Request(scope)
+    from fastapi.security import HTTPAuthorizationCredentials
+
+    resolved_client = await get_tmdb_client(
+        req,
+        HTTPAuthorizationCredentials(scheme="Bearer", credentials=token),
+        db_session,
+    )
+    assert resolved_client.api_key == "user_key_abcd9876"
+    assert resolved_client.fallback_api_key == get_settings().tmdb_api_key
+
+    # Verify TMDBClient uses user key first, and falls back to main key on 401/expired
+    seen_calls: list[tuple[str | None, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_calls.append(
+            (request.url.params.get("api_key"), request.headers.get("Authorization"))
+        )
+        api_key = request.url.params.get("api_key")
+        if api_key == "valid_user_key":
+            return httpx.Response(200, json={"results": [{"id": 1, "title": "User Key Hit"}]})
+        if api_key == "expired_user_key":
+            return httpx.Response(401, json={"status_message": "Invalid API key"})
+        if api_key == "main_server_key":
+            return httpx.Response(200, json={"results": [{"id": 2, "title": "Fallback Hit"}]})
+        return httpx.Response(404, json={"status_message": "Not found"})
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="https://mock.tmdb"
+    ) as http_client:
+        # 1. Valid custom key succeeds without touching main server key
+        ok_client = TMDBClient(
+            api_key="valid_user_key",
+            base_url="https://mock.tmdb",
+            fallback_api_key="main_server_key",
+            http_client=http_client,
+        )
+        ok_res = await ok_client.search_movies("test_valid")
+        assert ok_res["results"][0]["title"] == "User Key Hit"
+        assert seen_calls == [("valid_user_key", None)]
+
+        # 2. Expired custom key (401) automatically falls back to main server key
+        seen_calls.clear()
+        fb_client = TMDBClient(
+            api_key="expired_user_key",
+            base_url="https://mock.tmdb",
+            fallback_api_key="main_server_key",
+            http_client=http_client,
+        )
+        fb_res = await fb_client.search_movies("test_fallback")
+        assert fb_res["results"][0]["title"] == "Fallback Hit"
+        assert seen_calls == [("expired_user_key", None), ("main_server_key", None)]
+
+        # 3. Testing expired key directly without fallback reports invalid
+        valid, detail = await fb_client.test_credentials()
+        assert valid is False
+        assert "401" in detail
+
+        # 4. 404 resource error does not trigger extra fallback retry
+        seen_calls.clear()
+        not_found_client = TMDBClient(
+            api_key="missing_item_key",
+            base_url="https://mock.tmdb",
+            fallback_api_key="main_server_key",
+            http_client=http_client,
+        )
+        try:
+            await not_found_client.get_movie(999999)
+            raise AssertionError("Expected TMDBError for 404")
+        except TMDBError as exc:
+            assert "404" in str(exc) or "not found" in str(exc).lower()
+        assert len(seen_calls) == 1
+
+    # Clearing custom key reverts user to server default
+    clear_resp = await client.patch(
+        "/api/v1/auth/me",
+        headers=headers,
+        json={"tmdb_api_key": None},
+    )
+    assert clear_resp.status_code == 200
+    assert clear_resp.json()["has_custom_tmdb_api_key"] is False
+    assert clear_resp.json()["tmdb_api_key_masked"] is None

@@ -3,6 +3,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.database import get_db
 from app.deps import get_current_user
 from app.models import Notification, OAuthClient, OAuthDeviceCode, User, UserFollow, utcnow
@@ -12,6 +13,8 @@ from app.schemas import (
     OAuthClientCreateIn,
     OAuthClientOut,
     PaginatedOut,
+    TMDBKeyTestIn,
+    TMDBKeyTestOut,
     UserLoginIn,
     UserOut,
     UserProfileUpdateIn,
@@ -22,13 +25,25 @@ from app.services.auth_service import (
     authenticate_user,
     create_access_token,
     create_oauth_client,
+    decrypt_user_secret,
+    encrypt_user_secret,
     ensure_utc,
     get_oauth_client,
     issue_authorization_code,
+    mask_user_secret,
     register_user,
 )
+from app.services.tmdb_client import TMDBClient
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
+
+
+def _to_user_out(user: User) -> UserOut:
+    raw_key = decrypt_user_secret(user.tmdb_api_key)
+    out = UserOut.model_validate(user)
+    out.has_custom_tmdb_api_key = bool(raw_key)
+    out.tmdb_api_key_masked = mask_user_secret(raw_key)
+    return out
 
 
 class OAuthConsentApproveIn(BaseModel):
@@ -65,7 +80,7 @@ async def register(body: UserRegisterIn, db: AsyncSession = Depends(get_db)) -> 
         timezone=body.timezone,
     )
     token = create_access_token(user.id)
-    return AuthTokenOut(access_token=token, user=UserOut.model_validate(user))
+    return AuthTokenOut(access_token=token, user=_to_user_out(user))
 
 
 @router.post("/login", response_model=AuthTokenOut)
@@ -77,12 +92,12 @@ async def login(body: UserLoginIn, db: AsyncSession = Depends(get_db)) -> AuthTo
             detail="Invalid credentials",
         )
     token = create_access_token(user.id)
-    return AuthTokenOut(access_token=token, user=UserOut.model_validate(user))
+    return AuthTokenOut(access_token=token, user=_to_user_out(user))
 
 
 @router.get("/me", response_model=UserOut)
 async def me(user: User = Depends(get_current_user)) -> UserOut:
-    return UserOut.model_validate(user)
+    return _to_user_out(user)
 
 
 @router.patch("/me", response_model=UserOut)
@@ -93,6 +108,12 @@ async def update_me(
 ) -> UserOut:
     if body.display_name is not None:
         user.display_name = body.display_name.strip()
+
+    if "tmdb_api_key" in body.model_fields_set:
+        if body.tmdb_api_key:
+            user.tmdb_api_key = encrypt_user_secret(body.tmdb_api_key)
+        else:
+            user.tmdb_api_key = None
 
     became_public = False
     if body.is_private is not None and body.is_private != user.is_private:
@@ -133,7 +154,31 @@ async def update_me(
 
     await db.commit()
     await db.refresh(user)
-    return UserOut.model_validate(user)
+    return _to_user_out(user)
+
+
+@router.post("/me/tmdb-test", response_model=TMDBKeyTestOut)
+async def test_tmdb_api_key(
+    body: TMDBKeyTestIn | None = None,
+    user: User = Depends(get_current_user),
+) -> TMDBKeyTestOut:
+    candidate = (
+        body.api_key.strip()
+        if body and body.api_key and body.api_key.strip()
+        else decrypt_user_secret(user.tmdb_api_key)
+    )
+    if not candidate:
+        return TMDBKeyTestOut(
+            valid=False,
+            detail="No custom TMDB API key entered or saved.",
+        )
+    client = TMDBClient(
+        api_key=candidate,
+        base_url=get_settings().tmdb_base_url,
+        fallback_api_key="",
+    )
+    valid, detail = await client.test_credentials()
+    return TMDBKeyTestOut(valid=valid, detail=detail)
 
 
 @router.get("/oauth-apps", response_model=PaginatedOut[OAuthClientOut])

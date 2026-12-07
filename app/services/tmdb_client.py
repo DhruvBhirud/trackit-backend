@@ -1,3 +1,4 @@
+import logging
 import time
 from collections import OrderedDict
 from typing import Any
@@ -5,6 +6,8 @@ from typing import Any
 import httpx
 
 from app.config import get_settings
+
+logger = logging.getLogger(__name__)
 
 _HTTP_LIMITS = httpx.Limits(
     max_connections=50,
@@ -18,6 +21,27 @@ _response_cache: OrderedDict[
     tuple[str, str, str, tuple[tuple[str, Any], ...]],
     tuple[float, dict[str, Any]],
 ] = OrderedDict()
+
+
+def _is_usable_key(key: str | None) -> bool:
+    if not key:
+        return False
+    cleaned = key.strip()
+    return bool(cleaned and cleaned != "your_tmdb_api_key_here")
+
+
+def _normalize_key(key: str) -> str:
+    cleaned = key.strip()
+    if cleaned.lower().startswith("bearer "):
+        cleaned = cleaned[7:].strip()
+    return cleaned
+
+
+def _build_auth(key: str, params_dict: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+    clean = _normalize_key(key)
+    if len(clean) > 40 and "." in clean:
+        return dict(params_dict), {"Authorization": f"Bearer {clean}"}
+    return {"api_key": clean, **params_dict}, {}
 
 
 def _get_http_client(base_url: str) -> httpx.AsyncClient:
@@ -50,31 +74,46 @@ class TMDBNotConfiguredError(TMDBError):
 
 
 class TMDBClient:
-    def __init__(self, api_key: str | None = None, base_url: str | None = None) -> None:
+    def __init__(
+        self,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        *,
+        fallback_api_key: str | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
         settings = get_settings()
         self.api_key = api_key if api_key is not None else settings.tmdb_api_key
+        self.fallback_api_key = fallback_api_key
         self.base_url = (base_url or settings.tmdb_base_url).rstrip("/")
+        self._http_client = http_client
 
     @property
     def is_configured(self) -> bool:
-        return bool(self.api_key and self.api_key != "your_tmdb_api_key_here")
+        return _is_usable_key(self.api_key) or _is_usable_key(self.fallback_api_key)
 
-    async def _get(
+    def _candidate_keys(self) -> list[str]:
+        candidates: list[str] = []
+        for raw in (self.api_key, self.fallback_api_key):
+            if _is_usable_key(raw):
+                norm = _normalize_key(raw or "")
+                if norm and norm not in candidates:
+                    candidates.append(norm)
+        return candidates
+
+    async def _request_once(
         self,
+        key: str,
         path: str,
-        params: dict[str, Any] | None = None,
+        params_dict: dict[str, Any],
         *,
         cache_ttl: float = 0.0,
     ) -> dict[str, Any]:
-        if not self.is_configured:
-            raise TMDBNotConfiguredError("TMDB_API_KEY is not configured")
-
-        params_dict = params or {}
         cache_key: tuple[str, str, str, tuple[tuple[str, Any], ...]] | None = None
         now = time.monotonic()
         if cache_ttl > 0:
             frozen_params = tuple(sorted((str(k), str(v)) for k, v in params_dict.items()))
-            cache_key = (self.base_url, self.api_key or "", path, frozen_params)
+            cache_key = (self.base_url, key, path, frozen_params)
             cached = _response_cache.get(cache_key)
             if cached is not None:
                 expires_at, payload = cached
@@ -83,9 +122,13 @@ class TMDBClient:
                     return payload
                 _response_cache.pop(cache_key, None)
 
-        query = {"api_key": self.api_key, **params_dict}
-        client = _get_http_client(self.base_url)
-        resp = await client.get(path, params=query)
+        query, auth_headers = _build_auth(key, params_dict)
+        client = self._http_client or _get_http_client(self.base_url)
+        try:
+            resp = await client.get(path, params=query, headers=auth_headers)
+        except httpx.HTTPError as exc:
+            raise TMDBError(f"TMDB network error: {exc}") from exc
+
         if resp.status_code == 404:
             raise TMDBError(f"TMDB resource not found: {path}")
         if resp.status_code >= 400:
@@ -99,6 +142,47 @@ class TMDBClient:
                 _response_cache.popitem(last=False)
 
         return data
+
+    async def _get(
+        self,
+        path: str,
+        params: dict[str, Any] | None = None,
+        *,
+        cache_ttl: float = 0.0,
+    ) -> dict[str, Any]:
+        candidates = self._candidate_keys()
+        if not candidates:
+            raise TMDBNotConfiguredError("TMDB_API_KEY is not configured")
+
+        params_dict = params or {}
+        for idx, key in enumerate(candidates):
+            has_fallback = idx + 1 < len(candidates)
+            try:
+                return await self._request_once(
+                    key, path, params_dict, cache_ttl=cache_ttl
+                )
+            except TMDBError as exc:
+                if has_fallback and not str(exc).startswith("TMDB resource not found:"):
+                    logger.warning(
+                        "Primary TMDB API key failed for %s (%s); falling back to default key.",
+                        path,
+                        exc,
+                    )
+                    continue
+                raise
+
+        raise TMDBNotConfiguredError("TMDB_API_KEY is not configured")
+
+    async def test_credentials(self) -> tuple[bool, str]:
+        """Validate this client's primary key without falling back to the server default."""
+        if not _is_usable_key(self.api_key):
+            return False, "No TMDB API key provided."
+        key = _normalize_key(self.api_key or "")
+        try:
+            await self._request_once(key, "/genre/movie/list", {}, cache_ttl=0.0)
+            return True, "TMDB API key verified successfully."
+        except TMDBError as exc:
+            return False, str(exc)
 
     async def search_multi(self, query: str, page: int = 1) -> dict[str, Any]:
         return await self._get("/search/multi", {"query": query, "page": page}, cache_ttl=180.0)
