@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Awaitable, Callable
+from datetime import date
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -29,7 +30,7 @@ from app.services.catalog_search import (
     resolve_genre_for_media,
     resolve_keyword_ids,
 )
-from app.services.catalog_service import get_or_import_movie, get_or_import_show
+from app.services.catalog_service import get_or_import_movie, get_or_import_show, parse_date
 from app.services.tmdb_client import TMDBClient, TMDBError, TMDBNotConfiguredError
 
 router = APIRouter(prefix="/api/v1/catalog", tags=["catalog"])
@@ -123,7 +124,10 @@ async def _map_tmdb_results(
         tid = int(r["id"])
         title = r.get("title") or r.get("name") or ""
         date_str = r.get("release_date") or r.get("first_air_date") or ""
-        year = int(date_str[:4]) if len(date_str) >= 4 and date_str[:4].isdigit() else None
+        release_dt = parse_date(date_str)
+        year = release_dt.year if release_dt else (
+            int(date_str[:4]) if len(date_str) >= 4 and date_str[:4].isdigit() else None
+        )
         local_id = local_movies.get(tid) if mtype == "movie" else local_shows.get(tid)
         items.append(
             SearchResultItem(
@@ -131,6 +135,7 @@ async def _map_tmdb_results(
                 tmdb_id=tid,
                 title=title,
                 year=year,
+                release_date=release_dt,
                 overview=r.get("overview") or "",
                 poster_path=r.get("poster_path") or "",
                 local_id=local_id,
@@ -185,12 +190,13 @@ async def _discover_with_fallback(
     origin_country: str | None = None,
     original_language: str | None = None,
     sort: str | None = None,
+    upcoming: bool = False,
     fallback_query: str = "",
     page: int,
     limit: int,
 ) -> tuple[list[dict[str, Any]], int]:
     """Fetch TMDB /discover results, broadening sparse keyword matches on page 1."""
-    if not (genre_ids or keyword_ids or origin_country or original_language):
+    if not (genre_ids or keyword_ids or origin_country or original_language or upcoming):
         if not fallback_query:
             params_base = build_discover_params(media_type, sort=sort, page=1)
             return await _fetch_tmdb_slice(
@@ -212,6 +218,7 @@ async def _discover_with_fallback(
         origin_country=origin_country,
         original_language=original_language,
         sort=sort,
+        upcoming=upcoming,
         page=1,
     )
     raw, total = await _fetch_tmdb_slice(
@@ -224,7 +231,7 @@ async def _discover_with_fallback(
         page == 1
         and len(raw) < min(4, limit)
         and has_keyword_filter
-        and (fallback_genres or origin_country or original_language or genre_ids)
+        and (fallback_genres or origin_country or original_language or genre_ids or upcoming)
     ):
         seen_ids = {int(r["id"]) for r in raw if r.get("id") is not None}
         broad_params = build_discover_params(
@@ -233,6 +240,7 @@ async def _discover_with_fallback(
             origin_country=origin_country,
             original_language=original_language,
             sort=sort,
+            upcoming=upcoming,
             page=1,
         )
         broad_data = await tmdb.discover(media_type, broad_params)
@@ -278,6 +286,7 @@ async def _smart_discover_raw(
         fallback_genres=fallback_genres,
         origin_country=intent.origin_country,
         original_language=intent.original_language,
+        upcoming=intent.upcoming,
         fallback_query=intent.fallback_search_query,
         page=page,
         limit=limit,
@@ -386,6 +395,7 @@ async def search_catalog(
                     tmdb_id=m.tmdb_id,
                     title=m.title,
                     year=m.year,
+                    release_date=m.release_date,
                     overview=m.overview,
                     poster_path=m.poster_path,
                     local_id=m.id,
@@ -400,6 +410,7 @@ async def search_catalog(
                     tmdb_id=s.tmdb_id,
                     title=s.name,
                     year=s.year,
+                    release_date=s.first_air_date,
                     overview=s.overview,
                     poster_path=s.poster_path,
                     local_id=s.id,
@@ -425,7 +436,10 @@ async def _fetch_discover_tmdb_raw(
     theme: str | None = None,
     sort: str | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    has_filters = bool(genre or country or theme or sort or category == "top_rated")
+    is_upcoming = category == "upcoming"
+    has_filters = bool(
+        genre or country or theme or sort or category in ("top_rated", "upcoming")
+    )
     if has_filters:
         movie_genres, tv_genres = await get_genre_catalog(tmdb)
         genre_ids: list[int] = []
@@ -447,7 +461,9 @@ async def _fetch_discover_tmdb_raw(
                 kw_phrases.append(t_norm)
 
         keyword_ids = await resolve_keyword_ids(tmdb, kw_phrases)
-        effective_sort = sort or ("top_rated" if category == "top_rated" else "popular")
+        effective_sort = sort or (
+            "top_rated" if category == "top_rated" else "popular"
+        )
         return await _discover_with_fallback(
             tmdb,
             media_type,
@@ -457,6 +473,7 @@ async def _fetch_discover_tmdb_raw(
             fallback_genres=fallback_genres,
             origin_country=country,
             sort=effective_sort,
+            upcoming=is_upcoming,
             fallback_query=theme or "",
             page=page,
             limit=limit,
@@ -474,25 +491,35 @@ async def _discover_local_fallback(
     db: AsyncSession,
     media_type: str,
     *,
+    category: str = "trending",
     page: int,
     limit: int,
     viewer: User | None = None,
 ) -> tuple[list[SearchResultItem], int]:
     offset = (page - 1) * limit
+    today = date.today()
     if media_type == "movie":
-        total = int((await db.execute(select(func.count(Movie.id)))).scalar_one() or 0)
-        m_res = await db.execute(
-            select(Movie)
-            .order_by(Movie.last_synced_at.desc())
-            .offset(offset)
-            .limit(limit)
-        )
+        base_stmt = select(Movie)
+        count_stmt = select(func.count(Movie.id))
+        if category == "upcoming":
+            base_stmt = base_stmt.where(
+                Movie.release_date.is_not(None), Movie.release_date > today
+            ).order_by(Movie.release_date.asc())
+            count_stmt = count_stmt.where(
+                Movie.release_date.is_not(None), Movie.release_date > today
+            )
+        else:
+            base_stmt = base_stmt.order_by(Movie.last_synced_at.desc())
+
+        total = int((await db.execute(count_stmt)).scalar_one() or 0)
+        m_res = await db.execute(base_stmt.offset(offset).limit(limit))
         items = [
             SearchResultItem(
                 media_type="movie",
                 tmdb_id=m.tmdb_id,
                 title=m.title,
                 year=m.year,
+                release_date=m.release_date,
                 overview=m.overview,
                 poster_path=m.poster_path,
                 local_id=m.id,
@@ -501,19 +528,27 @@ async def _discover_local_fallback(
         ]
         return await _attach_watchlist_ids(db, viewer, items), total
 
-    total = int((await db.execute(select(func.count(Show.id)))).scalar_one() or 0)
-    s_res = await db.execute(
-        select(Show)
-        .order_by(Show.last_synced_at.desc())
-        .offset(offset)
-        .limit(limit)
-    )
+    base_stmt = select(Show)
+    count_stmt = select(func.count(Show.id))
+    if category == "upcoming":
+        base_stmt = base_stmt.where(
+            Show.first_air_date.is_not(None), Show.first_air_date > today
+        ).order_by(Show.first_air_date.asc())
+        count_stmt = count_stmt.where(
+            Show.first_air_date.is_not(None), Show.first_air_date > today
+        )
+    else:
+        base_stmt = base_stmt.order_by(Show.last_synced_at.desc())
+
+    total = int((await db.execute(count_stmt)).scalar_one() or 0)
+    s_res = await db.execute(base_stmt.offset(offset).limit(limit))
     items = [
         SearchResultItem(
             media_type="tv",
             tmdb_id=s.tmdb_id,
             title=s.name,
             year=s.year,
+            release_date=s.first_air_date,
             overview=s.overview,
             poster_path=s.poster_path,
             local_id=s.id,
@@ -526,13 +561,17 @@ async def _discover_local_fallback(
 @router.get("/discover", response_model=PaginatedOut[SearchResultItem])
 async def discover_catalog(
     media_type: str = Query(default="all", pattern=r"^(all|movie|tv)$"),
-    category: str = Query(default="trending", pattern=r"^(trending|popular|top_rated)$"),
+    category: str = Query(
+        default="trending", pattern=r"^(trending|popular|top_rated|upcoming)$"
+    ),
     genre: str | None = Query(default=None, max_length=64),
     country: str | None = Query(
         default=None, min_length=2, max_length=2, pattern=r"^[A-Za-z]{2}$"
     ),
     theme: str | None = Query(default=None, max_length=80),
-    sort: str | None = Query(default=None, pattern=r"^(popular|top_rated|newest)$"),
+    sort: str | None = Query(
+        default=None, pattern=r"^(popular|top_rated|newest|soonest)$"
+    ),
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=18, ge=1, le=50),
     db: AsyncSession = Depends(get_db),
@@ -601,10 +640,10 @@ async def discover_catalog(
     if media_type == "all":
         per_type_limit = max(1, limit // 2)
         movies, m_total = await _discover_local_fallback(
-            db, "movie", page=page, limit=per_type_limit, viewer=viewer
+            db, "movie", category=category, page=page, limit=per_type_limit, viewer=viewer
         )
         shows, s_total = await _discover_local_fallback(
-            db, "tv", page=page, limit=per_type_limit, viewer=viewer
+            db, "tv", category=category, page=page, limit=per_type_limit, viewer=viewer
         )
         combined_local: list[SearchResultItem] = []
         for idx in range(max(len(movies), len(shows))):
@@ -617,7 +656,7 @@ async def discover_catalog(
         )
 
     items, total = await _discover_local_fallback(
-        db, media_type, page=page, limit=limit, viewer=viewer
+        db, media_type, category=category, page=page, limit=limit, viewer=viewer
     )
     return build_paginated(items, total=total, page=page, limit=limit)
 

@@ -273,6 +273,7 @@ class SearchResultItem(BaseModel):
     tmdb_id: int
     title: str
     year: int | None = None
+    release_date: date | None = None
     overview: str = ""
     poster_path: str = ""
     local_id: int | None = None

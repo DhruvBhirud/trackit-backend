@@ -397,3 +397,20 @@ async def test_smart_category_search_and_discover_filters(client: AsyncClient) -
     )
     assert disc_tv_horror.status_code == 200
     assert disc_tv_horror.json()["items"][0]["media_type"] == "tv"
+
+    # Dedicated upcoming discover returns movies & shows with exact release_date
+    disc_upcoming = await client.get("/api/v1/catalog/discover?media_type=all&category=upcoming")
+    assert disc_upcoming.status_code == 200
+    up_items = disc_upcoming.json()["items"]
+    assert len(up_items) == 2
+    by_type = {it["media_type"]: it for it in up_items}
+    assert by_type["movie"]["title"] == "Future Blockbuster"
+    assert by_type["movie"]["release_date"] == "2027-07-16"
+    assert by_type["tv"]["title"] == "Upcoming Sci-Fi Series"
+    assert by_type["tv"]["release_date"] == "2027-03-05"
+
+    # Smart search supports "upcoming movies" as well
+    up_search = await client.get("/api/v1/catalog/search?q=upcoming+movies&media_type=multi")
+    assert up_search.status_code == 200
+    assert up_search.json()["items"][0]["title"] == "Future Blockbuster"
+    assert up_search.json()["items"][0]["release_date"] == "2027-07-16"

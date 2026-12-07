@@ -4,6 +4,7 @@ import asyncio
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from typing import Any
 
 from app.schemas import GenreOut
@@ -248,6 +249,7 @@ _keyword_cache: dict[tuple[str, str, str], tuple[float, list[int]]] = {}
 class SmartSearchIntent:
     is_category_query: bool = False
     explicit_media: str | None = None  # "movie" | "tv" | None
+    upcoming: bool = False
     movie_genre_ids: list[int] = field(default_factory=list)
     tv_genre_ids: list[int] = field(default_factory=list)
     origin_country: str | None = None
@@ -518,8 +520,15 @@ def parse_smart_search_query(
                 matched_theme = True
 
     # 2. Check single-word matches in remaining tokens
+    matched_upcoming = False
+    if _consume_phrase("coming soon"):
+        matched_upcoming = True
+
     leftover_content: list[str] = []
     for tok in remaining_tokens:
+        if tok == "upcoming":
+            matched_upcoming = True
+            continue
         if tok in _COUNTRY_LANGUAGE_ALIASES:
             c, lang = _COUNTRY_LANGUAGE_ALIASES[tok]
             origin_country = origin_country or c
@@ -560,7 +569,7 @@ def parse_smart_search_query(
     # Guard against literal title false positives (e.g. "Scary Movie", "American Pie")
     has_strong_media_word = has_plural_movie or has_plural_tv
     is_category = False
-    if matched_theme:
+    if matched_theme or matched_upcoming:
         is_category = True
     elif matched_genre and (has_strong_media_word or has_singular_media or not leftover_content):
         is_category = True
@@ -595,6 +604,7 @@ def parse_smart_search_query(
     return SmartSearchIntent(
         is_category_query=True,
         explicit_media=explicit_media,
+        upcoming=matched_upcoming,
         movie_genre_ids=_dedupe_ints(movie_gids),
         tv_genre_ids=_dedupe_ints(tv_gids),
         origin_country=origin_country,
@@ -618,6 +628,7 @@ def build_discover_params(
     origin_country: str | None = None,
     original_language: str | None = None,
     sort: str | None = None,
+    upcoming: bool = False,
     page: int = 1,
 ) -> dict[str, Any]:
     """Build TMDB /discover/{media_type} query parameters."""
@@ -625,6 +636,13 @@ def build_discover_params(
         "include_adult": "false",
         "page": page,
     }
+    if upcoming:
+        tomorrow = (date.today() + timedelta(days=1)).isoformat()
+        horizon = (date.today() + timedelta(days=365)).isoformat()
+        date_field = "primary_release_date" if media_type == "movie" else "first_air_date"
+        params[f"{date_field}.gte"] = tomorrow
+        params[f"{date_field}.lte"] = horizon
+
     if sort == "top_rated":
         params["sort_by"] = "vote_average.desc"
         params["vote_count.gte"] = 50
@@ -633,6 +651,10 @@ def build_discover_params(
             "primary_release_date.desc" if media_type == "movie" else "first_air_date.desc"
         )
         params["vote_count.gte"] = 5
+    elif sort == "soonest":
+        params["sort_by"] = (
+            "primary_release_date.asc" if media_type == "movie" else "first_air_date.asc"
+        )
     else:
         params["sort_by"] = "popularity.desc"
 

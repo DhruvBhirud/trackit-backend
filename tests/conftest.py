@@ -322,6 +322,35 @@ class MockTMDBClient(TMDBClient):
         genres = str(p.get("with_genres") or "")
         keywords = str(p.get("with_keywords") or "")
         country = str(p.get("with_origin_country") or "")
+        upcoming_movie_date = p.get("primary_release_date.gte")
+        upcoming_tv_date = p.get("first_air_date.gte")
+
+        if media_type == "movie" and upcoming_movie_date:
+            return {
+                "total_results": 1,
+                "results": [
+                    {
+                        "id": 99910,
+                        "title": "Future Blockbuster",
+                        "release_date": "2027-07-16",
+                        "overview": "Upcoming theatrical premiere.",
+                        "poster_path": "/future_movie.jpg",
+                    }
+                ],
+            }
+        if media_type == "tv" and upcoming_tv_date:
+            return {
+                "total_results": 1,
+                "results": [
+                    {
+                        "id": 99920,
+                        "name": "Upcoming Sci-Fi Series",
+                        "first_air_date": "2027-03-05",
+                        "overview": "Upcoming series premiere.",
+                        "poster_path": "/future_show.jpg",
+                    }
+                ],
+            }
 
         if media_type == "movie":
             if "27" in genres.split(","):
