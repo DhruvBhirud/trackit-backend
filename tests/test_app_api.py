@@ -332,3 +332,68 @@ async def test_episode_watch_catchup_options(client: AsyncClient) -> None:
     assert unwatch_all.json()["removed"] == 2  # Season 2 episodes
     assert unwatch_all.json()["progress_percent"] == 0.0
     assert unwatch_all.json()["status"] == "plan_to_watch"
+
+
+async def test_smart_category_search_and_discover_filters(client: AsyncClient) -> None:
+    # Genres endpoint exposes movie & TV genres
+    genres_resp = await client.get("/api/v1/catalog/genres")
+    assert genres_resp.status_code == 200
+    genres_data = genres_resp.json()
+    assert any(g["name"] == "Horror" for g in genres_data["movie"])
+    assert any(g["name"] == "Sci-Fi & Fantasy" for g in genres_data["tv"])
+
+    # Category search: "horror movies" routes to TMDB /discover/movie with Horror genre
+    horror_resp = await client.get("/api/v1/catalog/search?q=horror+movies&media_type=multi")
+    assert horror_resp.status_code == 200
+    horror_items = horror_resp.json()["items"]
+    assert len(horror_items) == 1
+    assert horror_items[0]["tmdb_id"] == 766
+    assert horror_items[0]["media_type"] == "movie"
+
+    # Explicit "movies" query returns empty on explicit media_type=tv section
+    horror_tv_resp = await client.get("/api/v1/catalog/search?q=horror+movies&media_type=tv")
+    assert horror_tv_resp.status_code == 200
+    assert horror_tv_resp.json()["total"] == 0
+
+    # Theme search: "holiday movies" resolves TMDB keyword IDs + discovers holiday titles
+    holiday_resp = await client.get("/api/v1/catalog/search?q=holiday+movies&media_type=multi")
+    assert holiday_resp.status_code == 200
+    assert holiday_resp.json()["items"][0]["title"] == "Home Alone"
+
+    # Combined country + theme search returns keyword hit + sparse broad fallback
+    ind_resp = await client.get(
+        "/api/v1/catalog/search?q=independence+day+movies+india&media_type=movie"
+    )
+    assert ind_resp.status_code == 200
+    ind_titles = [it["title"] for it in ind_resp.json()["items"]]
+    assert "Rang De Basanti" in ind_titles
+    assert "Lagaan" in ind_titles
+
+    # Plain title queries ("Independence Day", "Scary Movie") still use normal title search
+    title_resp = await client.get("/api/v1/catalog/search?q=Independence+Day&media_type=movie")
+    assert title_resp.status_code == 200
+    assert title_resp.json()["items"][0]["tmdb_id"] == 278  # mock search_movies
+
+    scary_resp = await client.get("/api/v1/catalog/search?q=Scary+Movie&media_type=movie")
+    assert scary_resp.status_code == 200
+    assert scary_resp.json()["items"][0]["tmdb_id"] == 278
+
+    # Discover endpoint with explicit filters (genre / country / theme / sort)
+    disc_horror = await client.get(
+        "/api/v1/catalog/discover?media_type=movie&genre=Horror&sort=top_rated"
+    )
+    assert disc_horror.status_code == 200
+    assert disc_horror.json()["items"][0]["tmdb_id"] == 766
+
+    disc_ind = await client.get(
+        "/api/v1/catalog/discover?media_type=movie&country=IN&theme=independence+day"
+    )
+    assert disc_ind.status_code == 200
+    assert any(it["title"] == "Rang De Basanti" for it in disc_ind.json()["items"])
+
+    # Cross-mapping Horror onto TV discover via keyword fallback
+    disc_tv_horror = await client.get(
+        "/api/v1/catalog/discover?media_type=tv&genre=Horror"
+    )
+    assert disc_tv_horror.status_code == 200
+    assert disc_tv_horror.json()["items"][0]["media_type"] == "tv"

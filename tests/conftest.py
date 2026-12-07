@@ -279,6 +279,118 @@ class MockTMDBClient(TMDBClient):
     async def popular(self, media_type: str, page: int = 1) -> dict[str, Any]:
         return await self.trending(media_type, page=page)
 
+    async def get_genres(self, media_type: str) -> dict[str, Any]:
+        if media_type == "movie":
+            return {
+                "genres": [
+                    {"id": 28, "name": "Action"},
+                    {"id": 35, "name": "Comedy"},
+                    {"id": 27, "name": "Horror"},
+                    {"id": 36, "name": "History"},
+                    {"id": 878, "name": "Science Fiction"},
+                    {"id": 53, "name": "Thriller"},
+                    {"id": 10752, "name": "War"},
+                ]
+            }
+        return {
+            "genres": [
+                {"id": 10759, "name": "Action & Adventure"},
+                {"id": 35, "name": "Comedy"},
+                {"id": 18, "name": "Drama"},
+                {"id": 9648, "name": "Mystery"},
+                {"id": 10765, "name": "Sci-Fi & Fantasy"},
+            ]
+        }
+
+    async def search_keywords(self, query: str, page: int = 1) -> dict[str, Any]:
+        q = query.strip().lower()
+        mapping = {
+            "holiday": [{"id": 207317, "name": "holiday"}],
+            "christmas": [{"id": 207317, "name": "christmas"}],
+            "independence day": [{"id": 1612, "name": "independence day"}],
+            "independence": [{"id": 1613, "name": "independence"}],
+            "patriotism": [{"id": 1614, "name": "patriotism"}],
+            "horror": [{"id": 315058, "name": "horror"}],
+        }
+        rows = mapping.get(q, [])
+        return {"total_results": len(rows), "results": rows}
+
+    async def discover(
+        self, media_type: str, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        p = params or {}
+        genres = str(p.get("with_genres") or "")
+        keywords = str(p.get("with_keywords") or "")
+        country = str(p.get("with_origin_country") or "")
+
+        if media_type == "movie":
+            if "27" in genres.split(","):
+                return {
+                    "total_results": 1,
+                    "results": [
+                        {
+                            "id": 766,
+                            "title": "Evil Dead II",
+                            "release_date": "1987-03-13",
+                            "overview": "Ash Williams returns to the cabin.",
+                            "poster_path": "/evildead2.jpg",
+                        }
+                    ],
+                }
+            if country == "IN":
+                if "1612" in keywords:
+                    return {
+                        "total_results": 1,
+                        "results": [
+                            {
+                                "id": 19404,
+                                "title": "Rang De Basanti",
+                                "release_date": "2006-01-26",
+                                "overview": "Indian patriotic drama.",
+                                "poster_path": "/rdb.jpg",
+                            }
+                        ],
+                    }
+                return {
+                    "total_results": 1,
+                    "results": [
+                        {
+                            "id": 20453,
+                            "title": "Lagaan",
+                            "release_date": "2001-06-15",
+                            "overview": "Historical Indian sports drama.",
+                            "poster_path": "/lagaan.jpg",
+                        }
+                    ],
+                }
+            if "207317" in keywords:
+                return {
+                    "total_results": 1,
+                    "results": [
+                        {
+                            "id": 771,
+                            "title": "Home Alone",
+                            "release_date": "1990-11-16",
+                            "overview": "Holiday family comedy.",
+                            "poster_path": "/homealone.jpg",
+                        }
+                    ],
+                }
+        if media_type == "tv" and ("315058" in keywords or "207317" in keywords):
+            return {
+                "total_results": 1,
+                "results": [
+                    {
+                        "id": 1400,
+                        "name": "Seasonal Anthology",
+                        "first_air_date": "2020-12-01",
+                        "overview": "Themed series.",
+                        "poster_path": "/seasonal.jpg",
+                    }
+                ],
+            }
+        return {"total_results": 0, "results": []}
+
     async def get_watch_providers(self, media_type: str, tmdb_id: int) -> dict[str, Any]:
         if media_type == "tv" and tmdb_id == 1399:
             return {

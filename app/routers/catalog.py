@@ -10,6 +10,7 @@ from app.database import get_db
 from app.deps import get_current_user, get_optional_user, get_tmdb_client
 from app.models import Movie, Season, Show, User, WatchlistItem
 from app.schemas import (
+    CatalogGenresOut,
     MovieOut,
     PaginatedOut,
     SearchResultItem,
@@ -17,6 +18,15 @@ from app.schemas import (
     WatchProviderItemOut,
     WatchProvidersOut,
     build_paginated,
+)
+from app.services.catalog_search import (
+    _THEME_EXPANSIONS,
+    SmartSearchIntent,
+    build_discover_params,
+    get_genre_catalog,
+    parse_smart_search_query,
+    resolve_genre_for_media,
+    resolve_keyword_ids,
 )
 from app.services.catalog_service import get_or_import_movie, get_or_import_show
 from app.services.tmdb_client import TMDBClient, TMDBError, TMDBNotConfiguredError
@@ -158,6 +168,124 @@ async def _fetch_tmdb_slice(
     return sliced, min(total_results, 10000)
 
 
+async def _discover_with_fallback(
+    tmdb: TMDBClient,
+    media_type: str,
+    *,
+    genre_ids: list[int],
+    keyword_ids: list[int],
+    has_keyword_filter: bool,
+    fallback_genres: list[int],
+    origin_country: str | None = None,
+    original_language: str | None = None,
+    sort: str | None = None,
+    fallback_query: str = "",
+    page: int,
+    limit: int,
+) -> tuple[list[dict[str, Any]], int]:
+    """Fetch TMDB /discover results, broadening sparse keyword matches on page 1."""
+    if not (genre_ids or keyword_ids or origin_country or original_language):
+        if not fallback_query:
+            params_base = build_discover_params(media_type, sort=sort, page=1)
+            return await _fetch_tmdb_slice(
+                lambda p: tmdb.discover(media_type, {**params_base, "page": p}),
+                page=page,
+                limit=limit,
+            )
+        fetcher = (
+            (lambda p: tmdb.search_movies(fallback_query, page=p))
+            if media_type == "movie"
+            else (lambda p: tmdb.search_shows(fallback_query, page=p))
+        )
+        return await _fetch_tmdb_slice(fetcher, page=page, limit=limit)
+
+    params_base = build_discover_params(
+        media_type,
+        genre_ids=genre_ids,
+        keyword_ids=keyword_ids,
+        origin_country=origin_country,
+        original_language=original_language,
+        sort=sort,
+        page=1,
+    )
+    raw, total = await _fetch_tmdb_slice(
+        lambda p: tmdb.discover(media_type, {**params_base, "page": p}),
+        page=page,
+        limit=limit,
+    )
+
+    if (
+        page == 1
+        and len(raw) < min(4, limit)
+        and has_keyword_filter
+        and (fallback_genres or origin_country or original_language or genre_ids)
+    ):
+        seen_ids = {int(r["id"]) for r in raw if r.get("id") is not None}
+        broad_params = build_discover_params(
+            media_type,
+            genre_ids=genre_ids or fallback_genres,
+            origin_country=origin_country,
+            original_language=original_language,
+            sort=sort,
+            page=1,
+        )
+        broad_data = await tmdb.discover(media_type, broad_params)
+        for row in broad_data.get("results") or []:
+            rid = row.get("id")
+            if rid is not None and int(rid) not in seen_ids:
+                raw.append(row)
+                seen_ids.add(int(rid))
+                if len(raw) >= limit:
+                    break
+        total = max(total, len(raw), int(broad_data.get("total_results") or 0))
+
+    return raw[:limit], total
+
+
+async def _smart_discover_raw(
+    tmdb: TMDBClient,
+    media_type: str,
+    intent: SmartSearchIntent,
+    *,
+    page: int,
+    limit: int,
+) -> tuple[list[dict[str, Any]], int]:
+    """Run TMDB /discover (with optional broadening on page 1) for a parsed category query."""
+    if intent.explicit_media and intent.explicit_media != media_type:
+        return [], 0
+
+    genre_ids = intent.movie_genre_ids if media_type == "movie" else intent.tv_genre_ids
+    kw_phrases = list(intent.keyword_queries)
+    if media_type == "tv":
+        kw_phrases.extend(intent.tv_extra_keywords)
+
+    keyword_ids = await resolve_keyword_ids(tmdb, kw_phrases)
+    fallback_genres = (
+        intent.fallback_movie_genres if media_type == "movie" else intent.fallback_tv_genres
+    )
+    return await _discover_with_fallback(
+        tmdb,
+        media_type,
+        genre_ids=genre_ids,
+        keyword_ids=keyword_ids,
+        has_keyword_filter=bool(keyword_ids or kw_phrases),
+        fallback_genres=fallback_genres,
+        origin_country=intent.origin_country,
+        original_language=intent.original_language,
+        fallback_query=intent.fallback_search_query,
+        page=page,
+        limit=limit,
+    )
+
+
+@router.get("/genres", response_model=CatalogGenresOut)
+async def list_catalog_genres(
+    tmdb: TMDBClient = Depends(get_tmdb_client),
+) -> CatalogGenresOut:
+    movie_genres, tv_genres = await get_genre_catalog(tmdb)
+    return CatalogGenresOut(movie=movie_genres, tv=tv_genres)
+
+
 @router.get("/search", response_model=PaginatedOut[SearchResultItem])
 async def search_catalog(
     q: str = Query(min_length=1, max_length=120),
@@ -170,6 +298,53 @@ async def search_catalog(
 ) -> PaginatedOut[SearchResultItem]:
     if tmdb.is_configured:
         try:
+            movie_genres, tv_genres = await get_genre_catalog(tmdb)
+            intent = parse_smart_search_query(q, movie_genres, tv_genres)
+
+            if intent.is_category_query:
+                if media_type in ("movie", "tv"):
+                    raw, total = await _smart_discover_raw(
+                        tmdb, media_type, intent, page=page, limit=limit
+                    )
+                    items = await _map_tmdb_results(
+                        db, raw, forced_media_type=media_type, viewer=viewer
+                    )
+                    return build_paginated(items, total=total, page=page, limit=limit)
+
+                # media_type == "multi"
+                if intent.explicit_media in ("movie", "tv"):
+                    target = intent.explicit_media
+                    raw, total = await _smart_discover_raw(
+                        tmdb, target, intent, page=page, limit=limit
+                    )
+                    items = await _map_tmdb_results(
+                        db, raw, forced_media_type=target, viewer=viewer
+                    )
+                    return build_paginated(items, total=total, page=page, limit=limit)
+
+                half_limit = max(1, (limit + 1) // 2)
+                tv_raw, tv_total = await _smart_discover_raw(
+                    tmdb, "tv", intent, page=page, limit=half_limit
+                )
+                mv_raw, mv_total = await _smart_discover_raw(
+                    tmdb, "movie", intent, page=page, limit=half_limit
+                )
+                tv_items = await _map_tmdb_results(
+                    db, tv_raw, forced_media_type="tv", viewer=viewer
+                )
+                mv_items = await _map_tmdb_results(
+                    db, mv_raw, forced_media_type="movie", viewer=viewer
+                )
+                combined: list[SearchResultItem] = []
+                for idx in range(max(len(tv_items), len(mv_items))):
+                    if idx < len(tv_items):
+                        combined.append(tv_items[idx])
+                    if idx < len(mv_items):
+                        combined.append(mv_items[idx])
+                return build_paginated(
+                    combined[:limit], total=tv_total + mv_total, page=page, limit=limit
+                )
+
             if media_type == "movie":
                 raw, total = await _fetch_tmdb_slice(
                     lambda p: tmdb.search_movies(q, page=p), page=page, limit=limit
@@ -246,15 +421,58 @@ async def _discover_for_type(
     page: int,
     limit: int,
     viewer: User | None = None,
+    genre: str | None = None,
+    country: str | None = None,
+    theme: str | None = None,
+    sort: str | None = None,
 ) -> tuple[list[SearchResultItem], int]:
+    has_filters = bool(genre or country or theme or sort or category == "top_rated")
     if tmdb.is_configured:
         try:
-            fetcher = (
-                (lambda p: tmdb.trending(media_type, page=p))
-                if category == "trending"
-                else (lambda p: tmdb.popular(media_type, page=p))
-            )
-            raw, total = await _fetch_tmdb_slice(fetcher, page=page, limit=limit)
+            if has_filters:
+                movie_genres, tv_genres = await get_genre_catalog(tmdb)
+                genre_ids: list[int] = []
+                kw_phrases: list[str] = []
+                if genre:
+                    genre_ids, extra_kws = resolve_genre_for_media(
+                        genre, media_type, movie_genres, tv_genres
+                    )
+                    kw_phrases.extend(extra_kws)
+
+                fallback_genres: list[int] = []
+                if theme:
+                    t_norm = " ".join(theme.lower().strip().split())
+                    if t_norm in _THEME_EXPANSIONS:
+                        t_kws, f_mg, f_tg = _THEME_EXPANSIONS[t_norm]
+                        kw_phrases.extend(t_kws)
+                        fallback_genres = f_mg if media_type == "movie" else f_tg
+                    else:
+                        kw_phrases.append(t_norm)
+
+                keyword_ids = await resolve_keyword_ids(tmdb, kw_phrases)
+                effective_sort = sort or (
+                    "top_rated" if category == "top_rated" else "popular"
+                )
+                raw, total = await _discover_with_fallback(
+                    tmdb,
+                    media_type,
+                    genre_ids=genre_ids,
+                    keyword_ids=keyword_ids,
+                    has_keyword_filter=bool(keyword_ids or theme),
+                    fallback_genres=fallback_genres,
+                    origin_country=country,
+                    sort=effective_sort,
+                    fallback_query=theme or "",
+                    page=page,
+                    limit=limit,
+                )
+            else:
+                fetcher = (
+                    (lambda p: tmdb.trending(media_type, page=p))
+                    if category == "trending"
+                    else (lambda p: tmdb.popular(media_type, page=p))
+                )
+                raw, total = await _fetch_tmdb_slice(fetcher, page=page, limit=limit)
             items = await _map_tmdb_results(
                 db, raw, forced_media_type=media_type, viewer=viewer
             )
@@ -312,7 +530,13 @@ async def _discover_for_type(
 @router.get("/discover", response_model=PaginatedOut[SearchResultItem])
 async def discover_catalog(
     media_type: str = Query(default="all", pattern=r"^(all|movie|tv)$"),
-    category: str = Query(default="trending", pattern=r"^(trending|popular)$"),
+    category: str = Query(default="trending", pattern=r"^(trending|popular|top_rated)$"),
+    genre: str | None = Query(default=None, max_length=64),
+    country: str | None = Query(
+        default=None, min_length=2, max_length=2, pattern=r"^[A-Za-z]{2}$"
+    ),
+    theme: str | None = Query(default=None, max_length=80),
+    sort: str | None = Query(default=None, pattern=r"^(popular|top_rated|newest)$"),
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=18, ge=1, le=50),
     db: AsyncSession = Depends(get_db),
@@ -322,10 +546,30 @@ async def discover_catalog(
     if media_type == "all":
         per_type_limit = max(1, limit // 2)
         movies, m_total = await _discover_for_type(
-            db, tmdb, "movie", category, page=page, limit=per_type_limit, viewer=viewer
+            db,
+            tmdb,
+            "movie",
+            category,
+            page=page,
+            limit=per_type_limit,
+            viewer=viewer,
+            genre=genre,
+            country=country,
+            theme=theme,
+            sort=sort,
         )
         shows, s_total = await _discover_for_type(
-            db, tmdb, "tv", category, page=page, limit=per_type_limit, viewer=viewer
+            db,
+            tmdb,
+            "tv",
+            category,
+            page=page,
+            limit=per_type_limit,
+            viewer=viewer,
+            genre=genre,
+            country=country,
+            theme=theme,
+            sort=sort,
         )
         combined: list[SearchResultItem] = []
         for idx in range(max(len(movies), len(shows))):
@@ -335,7 +579,17 @@ async def discover_catalog(
                 combined.append(movies[idx])
         return build_paginated(combined, total=m_total + s_total, page=page, limit=limit)
     items, total = await _discover_for_type(
-        db, tmdb, media_type, category, page=page, limit=limit, viewer=viewer
+        db,
+        tmdb,
+        media_type,
+        category,
+        page=page,
+        limit=limit,
+        viewer=viewer,
+        genre=genre,
+        country=country,
+        theme=theme,
+        sort=sort,
     )
     return build_paginated(items, total=total, page=page, limit=limit)
 

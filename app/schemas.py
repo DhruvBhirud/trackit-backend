@@ -279,6 +279,16 @@ class SearchResultItem(BaseModel):
     watchlist_id: int | None = None
 
 
+class GenreOut(BaseModel):
+    id: int
+    name: str
+
+
+class CatalogGenresOut(BaseModel):
+    movie: list[GenreOut]
+    tv: list[GenreOut]
+
+
 class UserStatsOut(BaseModel):
     movies_watched: int
     episodes_watched: int
