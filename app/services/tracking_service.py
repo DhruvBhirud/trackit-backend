@@ -1,7 +1,7 @@
 from datetime import UTC, date, datetime, time
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import case, delete, exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -270,12 +270,15 @@ class HistoryService:
 
     async def recompute_show_progress(self, show_id: int) -> UserShowProgress:
         today = date.today()
-        ep_res = await self.db.execute(
-            select(Episode).where(Episode.show_id == show_id, Episode.season_number > 0)
-        )
-        episodes = list(ep_res.scalars().all())
+        ep_rows = (
+            await self.db.execute(
+                select(Episode.id, Episode.air_date).where(
+                    Episode.show_id == show_id, Episode.season_number > 0
+                )
+            )
+        ).all()
         aired_ids = {
-            ep.id for ep in episodes if ep.air_date is not None and ep.air_date <= today
+            row.id for row in ep_rows if row.air_date is not None and row.air_date <= today
         }
         aired_count = len(aired_ids)
 
@@ -449,102 +452,128 @@ class HistoryService:
 async def get_next_episodes_for_shows(
     db: AsyncSession, user_id: int, show_ids: list[int]
 ) -> dict[int, Episode | None]:
-    """Batch-fetch the next unwatched aired episode for a page of shows in 2 queries."""
+    """Fetch the next unwatched aired episode for a page of shows in 1 SQL query."""
     if not show_ids:
         return {}
     today = date.today()
-    ep_res = await db.execute(
-        select(Episode)
+    watched_exists = exists(
+        select(WatchHistory.id).where(
+            WatchHistory.user_id == user_id,
+            WatchHistory.item_type == "episode",
+            WatchHistory.episode_id == Episode.id,
+        )
+    )
+    ranked = (
+        select(
+            Episode.id.label("ep_id"),
+            func.row_number()
+            .over(
+                partition_by=Episode.show_id,
+                order_by=(Episode.season_number.asc(), Episode.episode_number.asc()),
+            )
+            .label("rn"),
+        )
         .where(
             Episode.show_id.in_(show_ids),
             Episode.season_number > 0,
             Episode.air_date.is_not(None),
             Episode.air_date <= today,
+            ~watched_exists,
         )
-        .order_by(Episode.show_id.asc(), Episode.season_number.asc(), Episode.episode_number.asc())
+        .subquery()
     )
-    episodes = list(ep_res.scalars().all())
-    if not episodes:
-        return {sid: None for sid in show_ids}
-
-    watched_ids = set(
-        (
-            await db.execute(
-                select(WatchHistory.episode_id)
-                .where(
-                    WatchHistory.user_id == user_id,
-                    WatchHistory.item_type == "episode",
-                    WatchHistory.episode_id.in_([e.id for e in episodes]),
-                )
-                .distinct()
-            )
+    next_eps = (
+        await db.execute(
+            select(Episode)
+            .join(ranked, Episode.id == ranked.c.ep_id)
+            .where(ranked.c.rn == 1)
         )
-        .scalars()
-        .all()
-    )
+    ).scalars().all()
     next_by_show: dict[int, Episode | None] = {sid: None for sid in show_ids}
-    for ep in episodes:
-        if next_by_show.get(ep.show_id) is None and ep.id not in watched_ids:
-            next_by_show[ep.show_id] = ep
+    for ep in next_eps:
+        next_by_show[ep.show_id] = ep
     return next_by_show
 
 
 async def compute_user_stats(db: AsyncSession, user_id: int) -> dict[str, int]:
-    movies_count_res = await db.execute(
-        select(func.count(WatchHistory.id)).where(
-            WatchHistory.user_id == user_id, WatchHistory.item_type == "movie"
+    hist_row = (
+        await db.execute(
+            select(
+                func.coalesce(
+                    func.sum(case((WatchHistory.item_type == "movie", 1), else_=0)), 0
+                ).label("movies_watched"),
+                func.coalesce(
+                    func.sum(case((WatchHistory.item_type == "episode", 1), else_=0)), 0
+                ).label("episodes_watched"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (WatchHistory.item_type == "movie", func.coalesce(Movie.runtime, 110)),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("movie_minutes"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                WatchHistory.item_type == "episode",
+                                func.coalesce(Episode.runtime, 42),
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("ep_minutes"),
+            )
+            .select_from(WatchHistory)
+            .outerjoin(Movie, WatchHistory.movie_id == Movie.id)
+            .outerjoin(Episode, WatchHistory.episode_id == Episode.id)
+            .where(WatchHistory.user_id == user_id)
         )
-    )
-    movies_watched = int(movies_count_res.scalar_one() or 0)
+    ).one()
 
-    episodes_count_res = await db.execute(
-        select(func.count(WatchHistory.id)).where(
-            WatchHistory.user_id == user_id, WatchHistory.item_type == "episode"
+    prog_row = (
+        await db.execute(
+            select(
+                func.coalesce(
+                    func.sum(case((UserShowProgress.status == "watching", 1), else_=0)), 0
+                ).label("shows_watching"),
+                func.coalesce(
+                    func.sum(case((UserShowProgress.status == "completed", 1), else_=0)), 0
+                ).label("shows_completed"),
+            ).where(UserShowProgress.user_id == user_id)
         )
-    )
-    episodes_watched = int(episodes_count_res.scalar_one() or 0)
+    ).one()
 
-    movie_minutes_res = await db.execute(
-        select(func.coalesce(func.sum(func.coalesce(Movie.runtime, 110)), 0))
-        .select_from(WatchHistory)
-        .join(Movie, WatchHistory.movie_id == Movie.id)
-        .where(WatchHistory.user_id == user_id, WatchHistory.item_type == "movie")
+    ratings_subq = (
+        select(func.count(Rating.id))
+        .where(Rating.user_id == user_id)
+        .scalar_subquery()
     )
-    movie_minutes = int(movie_minutes_res.scalar_one() or 0)
-
-    ep_minutes_res = await db.execute(
-        select(func.coalesce(func.sum(func.coalesce(Episode.runtime, 42)), 0))
-        .select_from(WatchHistory)
-        .join(Episode, WatchHistory.episode_id == Episode.id)
-        .where(WatchHistory.user_id == user_id, WatchHistory.item_type == "episode")
+    watchlist_subq = (
+        select(func.count(WatchlistItem.id))
+        .where(WatchlistItem.user_id == user_id)
+        .scalar_subquery()
     )
-    ep_minutes = int(ep_minutes_res.scalar_one() or 0)
-
-    prog_res = await db.execute(
-        select(UserShowProgress.status).where(UserShowProgress.user_id == user_id)
-    )
-    statuses = list(prog_res.scalars().all())
-    shows_watching = sum(1 for s in statuses if s == "watching")
-    shows_completed = sum(1 for s in statuses if s == "completed")
-
-    ratings_count_res = await db.execute(
-        select(func.count(Rating.id)).where(Rating.user_id == user_id)
-    )
-    ratings_count = int(ratings_count_res.scalar_one() or 0)
-
-    watchlist_count_res = await db.execute(
-        select(func.count(WatchlistItem.id)).where(WatchlistItem.user_id == user_id)
-    )
-    watchlist_count = int(watchlist_count_res.scalar_one() or 0)
+    meta_row = (
+        await db.execute(
+            select(
+                ratings_subq.label("ratings_count"),
+                watchlist_subq.label("watchlist_count"),
+            )
+        )
+    ).one()
 
     return {
-        "movies_watched": movies_watched,
-        "episodes_watched": episodes_watched,
-        "shows_watching": shows_watching,
-        "shows_completed": shows_completed,
-        "total_watch_minutes": movie_minutes + ep_minutes,
-        "ratings_count": ratings_count,
-        "watchlist_count": watchlist_count,
+        "movies_watched": int(hist_row.movies_watched or 0),
+        "episodes_watched": int(hist_row.episodes_watched or 0),
+        "shows_watching": int(prog_row.shows_watching or 0),
+        "shows_completed": int(prog_row.shows_completed or 0),
+        "total_watch_minutes": int(hist_row.movie_minutes or 0) + int(hist_row.ep_minutes or 0),
+        "ratings_count": int(meta_row.ratings_count or 0),
+        "watchlist_count": int(meta_row.watchlist_count or 0),
     }
 
 

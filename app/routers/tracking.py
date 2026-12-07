@@ -466,28 +466,33 @@ async def get_show_progress(
     else:
         prog_status = "plan_to_watch"
 
-    wl_res = await db.execute(
-        select(WatchlistItem.id)
-        .where(
-            WatchlistItem.user_id == user.id,
-            WatchlistItem.item_type == "show",
-            WatchlistItem.show_id == show.id,
+    meta_row = (
+        await db.execute(
+            select(
+                select(WatchlistItem.id)
+                .where(
+                    WatchlistItem.user_id == user.id,
+                    WatchlistItem.item_type == "show",
+                    WatchlistItem.show_id == show.id,
+                )
+                .limit(1)
+                .scalar_subquery()
+                .label("watchlist_id"),
+                select(Rating.rating)
+                .where(
+                    Rating.user_id == user.id,
+                    Rating.item_type == "show",
+                    Rating.show_id == show.id,
+                )
+                .order_by(Rating.rated_at.desc())
+                .limit(1)
+                .scalar_subquery()
+                .label("rating_val"),
+            )
         )
-        .limit(1)
-    )
-    watchlist_id = wl_res.scalar_one_or_none()
-
-    r_res = await db.execute(
-        select(Rating.rating)
-        .where(
-            Rating.user_id == user.id,
-            Rating.item_type == "show",
-            Rating.show_id == show.id,
-        )
-        .order_by(Rating.rated_at.desc())
-        .limit(1)
-    )
-    rating_val = r_res.scalar_one_or_none()
+    ).one()
+    watchlist_id = meta_row.watchlist_id
+    rating_val = meta_row.rating_val
 
     return ShowProgressOut(
         show_id=show.id,
@@ -515,14 +520,14 @@ async def get_next_episode(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> EpisodeOut | None:
-    res = await db.execute(select(Show).where(Show.id == show_id))
-    show = res.scalar_one_or_none()
-    if show is None:
+    show_exists = (
+        await db.execute(select(Show.id).where(Show.id == show_id))
+    ).scalar_one_or_none()
+    if show_exists is None:
         raise HTTPException(status_code=404, detail="Show not found")
 
-    svc = HistoryService(db, user.id)
-    detail = await svc.get_show_progress_detail(show)
-    ep = detail["next_episode"]
+    next_map = await get_next_episodes_for_shows(db, user.id, [show_id])
+    ep = next_map.get(show_id)
     return EpisodeOut.model_validate(ep) if ep is not None else None
 
 
@@ -877,38 +882,43 @@ async def movie_user_status(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, int | bool | None]:
-    plays_res = await db.execute(
-        select(func.count(WatchHistory.id)).where(
-            WatchHistory.user_id == user.id,
-            WatchHistory.item_type == "movie",
-            WatchHistory.movie_id == movie_id,
+    row = (
+        await db.execute(
+            select(
+                select(func.count(WatchHistory.id))
+                .where(
+                    WatchHistory.user_id == user.id,
+                    WatchHistory.item_type == "movie",
+                    WatchHistory.movie_id == movie_id,
+                )
+                .scalar_subquery()
+                .label("plays"),
+                select(WatchlistItem.id)
+                .where(
+                    WatchlistItem.user_id == user.id,
+                    WatchlistItem.item_type == "movie",
+                    WatchlistItem.movie_id == movie_id,
+                )
+                .limit(1)
+                .scalar_subquery()
+                .label("watchlist_id"),
+                select(Rating.rating)
+                .where(
+                    Rating.user_id == user.id,
+                    Rating.item_type == "movie",
+                    Rating.movie_id == movie_id,
+                )
+                .order_by(Rating.rated_at.desc())
+                .limit(1)
+                .scalar_subquery()
+                .label("rating_val"),
+            )
         )
-    )
-    plays = int(plays_res.scalar_one() or 0)
-    wl_res = await db.execute(
-        select(WatchlistItem.id)
-        .where(
-            WatchlistItem.user_id == user.id,
-            WatchlistItem.item_type == "movie",
-            WatchlistItem.movie_id == movie_id,
-        )
-        .limit(1)
-    )
-    wl_id = wl_res.scalar_one_or_none()
-    r_res = await db.execute(
-        select(Rating.rating)
-        .where(
-            Rating.user_id == user.id,
-            Rating.item_type == "movie",
-            Rating.movie_id == movie_id,
-        )
-        .order_by(Rating.rated_at.desc())
-        .limit(1)
-    )
-    rating_val = r_res.scalar_one_or_none()
+    ).one()
+    plays = int(row.plays or 0)
     return {
         "watched": plays > 0,
         "plays": plays,
-        "watchlist_id": wl_id,
-        "rating": rating_val,
+        "watchlist_id": row.watchlist_id,
+        "rating": row.rating_val,
     }

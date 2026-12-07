@@ -7,6 +7,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -25,6 +26,7 @@ class Base(DeclarativeBase):
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (Index("ix_users_active_created", "is_active", "created_at"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     username: Mapped[str] = mapped_column(String(64), unique=True, index=True)
@@ -44,7 +46,11 @@ class User(Base):
 
 class UserFollow(Base):
     __tablename__ = "user_follows"
-    __table_args__ = (UniqueConstraint("follower_id", "following_id", name="uq_user_follow"),)
+    __table_args__ = (
+        UniqueConstraint("follower_id", "following_id", name="uq_user_follow"),
+        Index("ix_user_follows_following_status_created", "following_id", "status", "created_at"),
+        Index("ix_user_follows_follower_status", "follower_id", "status"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     follower_id: Mapped[int] = mapped_column(
@@ -61,6 +67,10 @@ class UserFollow(Base):
 
 class Notification(Base):
     __tablename__ = "notifications"
+    __table_args__ = (
+        Index("ix_notifications_user_read", "user_id", "is_read"),
+        Index("ix_notifications_user_created", "user_id", "created_at"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
@@ -78,6 +88,10 @@ class Notification(Base):
 
 class Movie(Base):
     __tablename__ = "movies"
+    __table_args__ = (
+        Index("ix_movies_title", "title"),
+        Index("ix_movies_last_synced", "last_synced_at"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     tmdb_id: Mapped[int] = mapped_column(Integer, unique=True, index=True)
@@ -97,6 +111,10 @@ class Movie(Base):
 
 class Show(Base):
     __tablename__ = "shows"
+    __table_args__ = (
+        Index("ix_shows_name", "name"),
+        Index("ix_shows_last_synced", "last_synced_at"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     tmdb_id: Mapped[int] = mapped_column(Integer, unique=True, index=True)
@@ -143,6 +161,7 @@ class Episode(Base):
     __tablename__ = "episodes"
     __table_args__ = (
         UniqueConstraint("show_id", "season_number", "episode_number", name="uq_show_ep"),
+        Index("ix_episodes_show_season_air", "show_id", "season_number", "air_date"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -167,6 +186,11 @@ class Episode(Base):
 
 class WatchHistory(Base):
     __tablename__ = "watch_history"
+    __table_args__ = (
+        Index("ix_watch_history_user_type_watched", "user_id", "item_type", "watched_at"),
+        Index("ix_watch_history_user_type_movie", "user_id", "item_type", "movie_id"),
+        Index("ix_watch_history_user_type_episode", "user_id", "item_type", "episode_id"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
@@ -188,7 +212,10 @@ class WatchHistory(Base):
 
 class UserShowProgress(Base):
     __tablename__ = "user_show_progress"
-    __table_args__ = (UniqueConstraint("user_id", "show_id", name="uq_user_show_progress"),)
+    __table_args__ = (
+        UniqueConstraint("user_id", "show_id", name="uq_user_show_progress"),
+        Index("ix_user_show_progress_user_status_last", "user_id", "status", "last_watched_at"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
@@ -226,6 +253,11 @@ class PlaybackProgress(Base):
 
 class WatchlistItem(Base):
     __tablename__ = "watchlist_items"
+    __table_args__ = (
+        Index("ix_watchlist_user_type_movie", "user_id", "item_type", "movie_id"),
+        Index("ix_watchlist_user_type_show", "user_id", "item_type", "show_id"),
+        Index("ix_watchlist_user_rank_listed", "user_id", "rank", "listed_at"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
@@ -254,6 +286,11 @@ class WatchlistItem(Base):
 
 class Rating(Base):
     __tablename__ = "ratings"
+    __table_args__ = (
+        Index("ix_ratings_user_type_movie", "user_id", "item_type", "movie_id"),
+        Index("ix_ratings_user_type_show", "user_id", "item_type", "show_id"),
+        Index("ix_ratings_user_rated", "user_id", "rated_at"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)

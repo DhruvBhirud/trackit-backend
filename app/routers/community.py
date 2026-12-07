@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -115,33 +115,37 @@ async def _build_user_summaries(
     incoming_request_set: set[int] = set()
 
     if viewer is not None:
-        outgoing_rows = (
+        rel_rows = (
             await db.execute(
-                select(UserFollow.following_id, UserFollow.status).where(
-                    UserFollow.follower_id == viewer.id,
-                    UserFollow.following_id.in_(user_ids),
+                select(
+                    UserFollow.follower_id,
+                    UserFollow.following_id,
+                    UserFollow.status,
+                ).where(
+                    or_(
+                        and_(
+                            UserFollow.follower_id == viewer.id,
+                            UserFollow.following_id.in_(user_ids),
+                        ),
+                        and_(
+                            UserFollow.following_id == viewer.id,
+                            UserFollow.follower_id.in_(user_ids),
+                        ),
+                    )
                 )
             )
         ).all()
-        for uid, st in outgoing_rows:
-            if st == "accepted":
-                is_following_set.add(uid)
-            elif st == "pending":
-                follow_requested_set.add(uid)
-
-        incoming_rows = (
-            await db.execute(
-                select(UserFollow.follower_id, UserFollow.status).where(
-                    UserFollow.following_id == viewer.id,
-                    UserFollow.follower_id.in_(user_ids),
-                )
-            )
-        ).all()
-        for uid, st in incoming_rows:
-            if st == "accepted":
-                follows_you_set.add(uid)
-            elif st == "pending":
-                incoming_request_set.add(uid)
+        for follower_id, following_id, st in rel_rows:
+            if follower_id == viewer.id:
+                if st == "accepted":
+                    is_following_set.add(following_id)
+                elif st == "pending":
+                    follow_requested_set.add(following_id)
+            if following_id == viewer.id:
+                if st == "accepted":
+                    follows_you_set.add(follower_id)
+                elif st == "pending":
+                    incoming_request_set.add(follower_id)
 
     visible_ids = [
         u.id
@@ -158,35 +162,26 @@ async def _build_user_summaries(
     watchlist_map: dict[int, int] = {}
 
     if visible_ids:
-        movies_watched_map = {
-            row[0]: int(row[1])
-            for row in (
-                await db.execute(
-                    select(
-                        WatchHistory.user_id, func.count(func.distinct(WatchHistory.movie_id))
-                    )
-                    .where(
-                        WatchHistory.user_id.in_(visible_ids),
-                        WatchHistory.item_type == "movie",
-                        WatchHistory.movie_id.is_not(None),
-                    )
-                    .group_by(WatchHistory.user_id)
+        hist_rows = (
+            await db.execute(
+                select(
+                    WatchHistory.user_id,
+                    func.count(
+                        func.distinct(
+                            case((WatchHistory.item_type == "movie", WatchHistory.movie_id))
+                        )
+                    ).label("movies_cnt"),
+                    func.coalesce(
+                        func.sum(case((WatchHistory.item_type == "episode", 1), else_=0)), 0
+                    ).label("episodes_cnt"),
                 )
-            ).all()
-        }
-        episodes_watched_map = {
-            row[0]: int(row[1])
-            for row in (
-                await db.execute(
-                    select(WatchHistory.user_id, func.count(WatchHistory.id))
-                    .where(
-                        WatchHistory.user_id.in_(visible_ids),
-                        WatchHistory.item_type == "episode",
-                    )
-                    .group_by(WatchHistory.user_id)
-                )
-            ).all()
-        }
+                .where(WatchHistory.user_id.in_(visible_ids))
+                .group_by(WatchHistory.user_id)
+            )
+        ).all()
+        for uid, movies_cnt, episodes_cnt in hist_rows:
+            movies_watched_map[uid] = int(movies_cnt or 0)
+            episodes_watched_map[uid] = int(episodes_cnt or 0)
 
         prog_rows = (
             await db.execute(
@@ -311,29 +306,27 @@ async def get_community_user(
 
 
 async def _follow_counts(db: AsyncSession, target_user_id: int) -> tuple[int, int]:
-    followers_count = int(
-        (
-            await db.execute(
-                select(func.count(UserFollow.id)).where(
+    row = (
+        await db.execute(
+            select(
+                select(func.count(UserFollow.id))
+                .where(
                     UserFollow.following_id == target_user_id,
                     UserFollow.status == "accepted",
                 )
-            )
-        ).scalar_one()
-        or 0
-    )
-    following_count = int(
-        (
-            await db.execute(
-                select(func.count(UserFollow.id)).where(
+                .scalar_subquery()
+                .label("followers_count"),
+                select(func.count(UserFollow.id))
+                .where(
                     UserFollow.follower_id == target_user_id,
                     UserFollow.status == "accepted",
                 )
+                .scalar_subquery()
+                .label("following_count"),
             )
-        ).scalar_one()
-        or 0
-    )
-    return followers_count, following_count
+        )
+    ).one()
+    return int(row.followers_count or 0), int(row.following_count or 0)
 
 
 @router.post("/users/{username}/follow", response_model=FollowStatusOut)
@@ -582,19 +575,15 @@ async def decline_follow_request(
 
 
 async def _unread_and_pending_counts(db: AsyncSession, user_id: int) -> tuple[int, int]:
-    unread_count = int(
-        (
-            await db.execute(
-                select(func.count(Notification.id)).where(
+    row = (
+        await db.execute(
+            select(
+                select(func.count(Notification.id))
+                .where(
                     Notification.user_id == user_id, Notification.is_read.is_(False)
                 )
-            )
-        ).scalar_one()
-        or 0
-    )
-    pending_count = int(
-        (
-            await db.execute(
+                .scalar_subquery()
+                .label("unread_count"),
                 select(func.count(UserFollow.id))
                 .join(User, UserFollow.follower_id == User.id)
                 .where(
@@ -602,11 +591,12 @@ async def _unread_and_pending_counts(db: AsyncSession, user_id: int) -> tuple[in
                     UserFollow.status == "pending",
                     User.is_active.is_(True),
                 )
+                .scalar_subquery()
+                .label("pending_count"),
             )
-        ).scalar_one()
-        or 0
-    )
-    return unread_count, pending_count
+        )
+    ).one()
+    return int(row.unread_count or 0), int(row.pending_count or 0)
 
 
 @router.get("/notifications/unread-count", response_model=UnreadCountsOut)

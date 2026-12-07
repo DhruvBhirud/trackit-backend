@@ -1,3 +1,4 @@
+import asyncio
 import re
 from datetime import date
 from typing import Any
@@ -33,9 +34,12 @@ async def _unique_slug(
         candidates.append(f"{base}-{year}")
     candidates.append(f"{base}-{tmdb_id}")
 
+    existing_rows = (
+        await db.execute(select(model.slug).where(model.slug.in_(candidates)))
+    ).scalars().all()
+    taken = set(existing_rows)
     for candidate in candidates:
-        existing = await db.execute(select(model.id).where(model.slug == candidate))
-        if existing.scalar_one_or_none() is None:
+        if candidate not in taken:
             return candidate
     return f"{base}-{tmdb_id}"
 
@@ -112,13 +116,20 @@ async def get_or_import_show(
 
     client = tmdb_client or TMDBClient()
     data = await client.get_show(tmdb_id)
-    seasons_payload: list[dict[str, Any]] = []
-    for season_summary in data.get("seasons", []):
-        season_num = season_summary.get("season_number")
-        if season_num is None:
-            continue
-        season_detail = await client.get_season(tmdb_id, int(season_num))
-        seasons_payload.append(season_detail)
+    season_nums = [
+        int(s["season_number"])
+        for s in data.get("seasons", [])
+        if s.get("season_number") is not None
+    ]
+    seasons_payload: list[dict[str, Any]] = (
+        list(
+            await asyncio.gather(
+                *(client.get_season(tmdb_id, s_num) for s_num in season_nums)
+            )
+        )
+        if season_nums
+        else []
+    )
 
     return await upsert_show_from_tmdb_data(db, data, seasons_payload, existing=existing)
 
@@ -175,6 +186,8 @@ async def upsert_show_from_tmdb_data(
     existing_eps_res = await db.execute(select(Episode).where(Episode.show_id == existing.id))
     ep_by_key = {(e.season_number, e.episode_number): e for e in existing_eps_res.scalars().all()}
 
+    new_seasons_created = False
+    season_records: list[tuple[Season, list[dict[str, Any]]]] = []
     for s_data in seasons_payload:
         s_num = int(s_data.get("season_number", 0))
         eps_list = s_data.get("episodes") or []
@@ -182,16 +195,21 @@ async def upsert_show_from_tmdb_data(
         if season is None:
             season = Season(show_id=existing.id, tmdb_season_number=s_num)
             db.add(season)
-            await db.flush()
             season_by_num[s_num] = season
+            new_seasons_created = True
 
         season.name = s_data.get("name") or f"Season {s_num}"
         season.overview = s_data.get("overview") or ""
         season.poster_path = s_data.get("poster_path") or ""
         season.episode_count = len(eps_list) or int(s_data.get("episode_count") or 0)
         season.air_date = parse_date(s_data.get("air_date"))
+        season_records.append((season, eps_list))
+
+    if new_seasons_created:
         await db.flush()
 
+    for season, eps_list in season_records:
+        s_num = season.tmdb_season_number
         for ep_data in eps_list:
             ep_num = int(ep_data.get("episode_number", 0))
             ep = ep_by_key.get((s_num, ep_num))

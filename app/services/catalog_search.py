@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from dataclasses import dataclass, field
@@ -312,8 +313,10 @@ async def get_genre_catalog(
                 pass
         return [GenreOut(id=gid, name=gname) for gid, gname in fallback]
 
-    movie_genres = await _load("movie", _DEFAULT_MOVIE_GENRES)
-    tv_genres = await _load("tv", _DEFAULT_TV_GENRES)
+    movie_genres, tv_genres = await asyncio.gather(
+        _load("movie", _DEFAULT_MOVIE_GENRES),
+        _load("tv", _DEFAULT_TV_GENRES),
+    )
     return movie_genres, tv_genres
 
 
@@ -328,40 +331,41 @@ async def resolve_keyword_ids(
         return []
     cache_ns = f"{tmdb.base_url}:{tmdb.api_key or ''}"
     now = time.monotonic()
-    collected: list[int] = []
+    norms = [p.lower().strip() for p in _dedupe_strs(phrases) if p.strip()]
+    if not norms:
+        return []
 
-    for phrase in _dedupe_strs(phrases):
-        norm = phrase.lower().strip()
-        if not norm:
-            continue
+    async def _fetch_phrase(norm: str) -> list[int]:
         ckey = (cache_ns, "kw", norm)
         cached = _keyword_cache.get(ckey)
         if cached and now - cached[0] < _CACHE_TTL_SECONDS:
-            ids = cached[1]
-        else:
-            ids = []
-            try:
-                data = await tmdb.search_keywords(norm, page=1)
-                rows = data.get("results") or []
-                # Prefer exact/prefix matches first
-                exact = [
-                    int(r["id"])
-                    for r in rows
-                    if isinstance(r, dict)
-                    and r.get("id") is not None
-                    and str(r.get("name") or "").strip().lower() == norm
-                ]
-                others = [
-                    int(r["id"])
-                    for r in rows
-                    if isinstance(r, dict)
-                    and r.get("id") is not None
-                    and int(r["id"]) not in exact
-                ]
-                ids = (exact + others)[:3]
-                _keyword_cache[ckey] = (now, ids)
-            except (TMDBNotConfiguredError, TMDBError):
-                ids = []
+            return cached[1]
+        try:
+            data = await tmdb.search_keywords(norm, page=1)
+            rows = data.get("results") or []
+            exact = [
+                int(r["id"])
+                for r in rows
+                if isinstance(r, dict)
+                and r.get("id") is not None
+                and str(r.get("name") or "").strip().lower() == norm
+            ]
+            others = [
+                int(r["id"])
+                for r in rows
+                if isinstance(r, dict)
+                and r.get("id") is not None
+                and int(r["id"]) not in exact
+            ]
+            ids = (exact + others)[:3]
+            _keyword_cache[ckey] = (now, ids)
+            return ids
+        except (TMDBNotConfiguredError, TMDBError):
+            return []
+
+    results = await asyncio.gather(*(_fetch_phrase(n) for n in norms))
+    collected: list[int] = []
+    for ids in results:
         for kid in ids:
             if kid not in collected:
                 collected.append(kid)

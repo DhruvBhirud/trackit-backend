@@ -250,15 +250,20 @@ async def _find_show_tmdb_payload(
         return None
     try:
         show_data = await tmdb.get_show(tmdb_id)
+        season_nums = [
+            int(s["season_number"])
+            for s in show_data.get("seasons", [])
+            if s.get("season_number") is not None
+        ]
         seasons_payload: list[dict[str, Any]] = []
-        for s in show_data.get("seasons", []):
-            s_num = s.get("season_number")
-            if s_num is None:
-                continue
-            try:
-                seasons_payload.append(await tmdb.get_season(tmdb_id, int(s_num)))
-            except TMDBError:
-                continue
+        if season_nums:
+            fetched = await asyncio.gather(
+                *(tmdb.get_season(tmdb_id, s_num) for s_num in season_nums),
+                return_exceptions=True,
+            )
+            for item in fetched:
+                if isinstance(item, dict):
+                    seasons_payload.append(item)
         return show_data, seasons_payload
     except TMDBError:
         return None
@@ -571,7 +576,7 @@ async def run_tvtime_import(
                     job.watchlisted_shows += 1
                 continue
 
-            show_modified = False
+            show_batch: list[tuple[Episode, datetime]] = []
             for r in watched_rows:
                 s_num = parse_int(r.get("season"))
                 e_num = parse_int(r.get("episode"))
@@ -599,13 +604,12 @@ async def run_tvtime_import(
                     continue
                 watched_dt = parse_tvtime_datetime(r.get("watched_at")) or utcnow()
                 for _ in range(to_add):
-                    await svc.add_episode(ep, watched_dt, recompute=False)
-                    job.imported_episodes += 1
-                    existing_counts[ep.id] = existing_counts.get(ep.id, 0) + 1
-                show_modified = True
+                    show_batch.append((ep, watched_dt))
+                job.imported_episodes += to_add
+                existing_counts[ep.id] = existing_counts.get(ep.id, 0) + to_add
 
-            if show_modified:
-                await svc.recompute_show_progress(show.id)
+            if show_batch:
+                await svc.add_episodes_bulk(show_batch, recompute_show_ids={show.id})
 
         await db.commit()
 

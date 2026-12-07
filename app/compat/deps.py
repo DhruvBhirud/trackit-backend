@@ -34,16 +34,19 @@ async def _resolve_user_from_token(
     if not raw_token:
         return None
     token_hash = hash_token(raw_token)
-    res = await db.execute(select(OAuthToken).where(OAuthToken.access_token_hash == token_hash))
-    token = res.scalar_one_or_none()
-    if token is None or token.revoked_at is not None:
+    res = await db.execute(
+        select(OAuthToken, User)
+        .join(User, OAuthToken.user_id == User.id)
+        .where(OAuthToken.access_token_hash == token_hash)
+    )
+    row = res.one_or_none()
+    if row is None:
+        return None
+    token, user = row
+    if token.revoked_at is not None or not user.is_active:
         return None
     exp = ensure_utc(token.expires_at)
     if exp is not None and exp < utcnow():
-        return None
-    user_res = await db.execute(select(User).where(User.id == token.user_id))
-    user = user_res.scalar_one_or_none()
-    if user is None or not user.is_active:
         return None
     return user
 

@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import NullPool
 
 from app.config import get_settings
+from app.services.tmdb_client import close_tmdb_clients
 
 
 def normalize_async_database_url(raw_url: str) -> tuple[str, dict[str, Any]]:
@@ -51,6 +52,15 @@ _engine_kwargs: dict[str, Any] = {
 }
 if os.environ.get("VERCEL"):
     _engine_kwargs["poolclass"] = NullPool
+elif not _db_url.startswith("sqlite"):
+    _engine_kwargs.update(
+        {
+            "pool_size": 10,
+            "max_overflow": 20,
+            "pool_recycle": 1800,
+            "pool_timeout": 30,
+        }
+    )
 
 engine = create_async_engine(_db_url, **_engine_kwargs)
 async_session_factory = async_sessionmaker(
@@ -74,6 +84,7 @@ def get_redis() -> Redis:
 
 async def close_connections() -> None:
     global _redis_client
+    await close_tmdb_clients()
     if _redis_client is not None:
         await _redis_client.aclose()
         _redis_client = None
