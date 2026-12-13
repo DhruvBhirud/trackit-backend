@@ -238,6 +238,37 @@ class ShowHiddenOut(BaseModel):
     status: str
 
 
+class CalendarEpisodeItemOut(BaseModel):
+    item_type: str = "episode"
+    air_date: date
+    watched: bool = False
+    show: ShowOut
+    episode: EpisodeOut
+
+
+class CalendarMovieItemOut(BaseModel):
+    item_type: str = "movie"
+    release_date: date
+    watched: bool = False
+    movie: MovieOut
+
+
+class CalendarDayGroupOut(BaseModel):
+    date: date
+    episodes: list[CalendarEpisodeItemOut] = []
+    movies: list[CalendarMovieItemOut] = []
+
+
+class CalendarOut(BaseModel):
+    start_date: date
+    end_date: date
+    days: int
+    total_episodes: int
+    total_movies: int
+    feed_path: str
+    dates: list[CalendarDayGroupOut]
+
+
 class MyShowItemOut(BaseModel):
     show: ShowOut
     progress: ShowProgressOut

@@ -652,3 +652,101 @@ async def test_up_next_and_hide_unhide_show(client: AsyncClient) -> None:
     )
     up4 = await client.get("/api/v1/tracking/up-next", headers=headers)
     assert [item["show"]["id"] for item in up4.json()["items"]] == [show2["id"]]
+
+
+async def test_personal_calendar_and_ics_feed(client: AsyncClient, db_session) -> None:
+    from datetime import date, timedelta
+
+    from sqlalchemy import update
+
+    from app.models import Episode, Movie
+
+    token, _ = await _register_and_login(client)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Import GoT (1399) + CatchUp (1400) + Movie (278)
+    got = (await client.post("/api/v1/catalog/shows/1399/import", headers=headers)).json()
+    catchup = (await client.post("/api/v1/catalog/shows/1400/import", headers=headers)).json()
+    movie = (await client.post("/api/v1/catalog/movies/278/import", headers=headers)).json()
+
+    got_s1 = [s for s in got["seasons"] if s["tmdb_season_number"] == 1][0]
+    ep_got_1 = got_s1["episodes"][0]
+    ep_got_future = got_s1["episodes"][2]
+    catchup_s1 = [s for s in catchup["seasons"] if s["tmdb_season_number"] == 1][0]
+
+    # Watch GoT S1E1 (tracked) and watchlist CatchUp + Movie 278
+    await client.post(
+        f"/api/v1/tracking/episodes/{ep_got_1['id']}/watch", headers=headers
+    )
+    await client.post(
+        "/api/v1/tracking/watchlist",
+        headers=headers,
+        json={"item_type": "show", "item_id": catchup["id"]},
+    )
+    await client.post(
+        "/api/v1/tracking/watchlist",
+        headers=headers,
+        json={"item_type": "movie", "item_id": movie["id"]},
+    )
+
+    # Set future GoT episode to Tomorrow and watchlisted Movie release to Tomorrow + 1
+    today = date.today()
+    tomorrow = today + timedelta(days=1)
+    day_after = today + timedelta(days=2)
+    await db_session.execute(
+        update(Episode).where(Episode.id == ep_got_future["id"]).values(air_date=tomorrow)
+    )
+    await db_session.execute(
+        update(Episode)
+        .where(Episode.id == catchup_s1["episodes"][0]["id"])
+        .values(air_date=tomorrow)
+    )
+    await db_session.execute(
+        update(Movie).where(Movie.id == movie["id"]).values(release_date=day_after)
+    )
+    await db_session.commit()
+
+    # Fetch calendar covering today..today+6
+    cal = await client.get(
+        f"/api/v1/calendar?start_date={today.isoformat()}&days=7",
+        headers=headers,
+    )
+    assert cal.status_code == 200
+    data = cal.json()
+    assert data["total_episodes"] == 2
+    assert data["total_movies"] == 1
+    assert data["feed_path"].startswith("/api/v1/calendar/feed.ics?token=")
+    assert [g["date"] for g in data["dates"]] == [tomorrow.isoformat(), day_after.isoformat()]
+    assert len(data["dates"][0]["episodes"]) == 2
+    assert data["dates"][1]["movies"][0]["movie"]["id"] == movie["id"]
+
+    # Historical window shows watched state accurately
+    hist_cal = await client.get(
+        "/api/v1/calendar?start_date=2011-04-16&days=10",
+        headers=headers,
+    )
+    assert hist_cal.status_code == 200
+    h_ep = hist_cal.json()["dates"][0]["episodes"][0]
+    assert h_ep["watched"] is True
+
+    # Dropping GoT excludes it from calendar & feed.ics
+    await client.post(f"/api/v1/tracking/shows/{got['id']}/hide", headers=headers)
+    cal_after_hide = await client.get(
+        f"/api/v1/calendar?start_date={today.isoformat()}&days=7",
+        headers=headers,
+    )
+    assert cal_after_hide.json()["total_episodes"] == 1
+    assert cal_after_hide.json()["dates"][0]["episodes"][0]["show"]["id"] == catchup["id"]
+
+    # app_access JWT must be rejected on feed.ics
+    bad_feed = await client.get(f"/api/v1/calendar/feed.ics?token={token}")
+    assert bad_feed.status_code == 401
+
+    # Valid tokenized .ics feed returns RFC 5545 calendar without auth header
+    feed_resp = await client.get(data["feed_path"])
+    assert feed_resp.status_code == 200
+    assert feed_resp.headers["content-type"].startswith("text/calendar")
+    assert "BEGIN:VCALENDAR" in feed_resp.text
+    assert "CatchUp Series S01E01" in feed_resp.text
+    assert "The Shawshank Redemption (Movie Release)" in feed_resp.text
+    assert "Game of Thrones S01E03" not in feed_resp.text

@@ -89,11 +89,43 @@ def create_access_token(user_id: int, expires_delta: timedelta | None = None) ->
 
 
 def decode_access_token(token: str) -> int | None:
+    active_settings = get_settings()
     try:
-        payload = jwt.decode(token, settings.secret_key, algorithms=[settings.algorithm])
+        payload = jwt.decode(
+            token, active_settings.secret_key, algorithms=[active_settings.algorithm]
+        )
     except JWTError:
         return None
     if payload.get("type") != "app_access":
+        return None
+    sub = payload.get("sub")
+    if sub is None:
+        return None
+    try:
+        return int(sub)
+    except (TypeError, ValueError):
+        return None
+
+
+def create_calendar_feed_token(user_id: int) -> str:
+    """Create a long-lived token scoped strictly to reading a user's .ics feed."""
+    active_settings = get_settings()
+    return jwt.encode(
+        {"sub": str(user_id), "type": "calendar_feed"},
+        active_settings.secret_key,
+        algorithm=active_settings.algorithm,
+    )
+
+
+def decode_calendar_feed_token(token: str) -> int | None:
+    active_settings = get_settings()
+    try:
+        payload = jwt.decode(
+            token, active_settings.secret_key, algorithms=[active_settings.algorithm]
+        )
+    except JWTError:
+        return None
+    if payload.get("type") != "calendar_feed":
         return None
     sub = payload.get("sub")
     if sub is None:
