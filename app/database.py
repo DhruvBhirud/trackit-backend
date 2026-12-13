@@ -1,9 +1,11 @@
+import asyncio
 import os
 from collections.abc import AsyncGenerator
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from redis.asyncio import Redis
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -68,9 +70,38 @@ async_session_factory = async_sessionmaker(
 )
 
 _redis_client: Redis | None = None
+_schema_ensured = False
+_schema_lock = asyncio.Lock()
+
+
+async def ensure_runtime_schema() -> None:
+    """Idempotently ensure newer additive columns exist in Postgres serverless cold starts."""
+    global _schema_ensured
+    if _schema_ensured or engine.dialect.name != "postgresql":
+        _schema_ensured = True
+        return
+    async with _schema_lock:
+        if _schema_ensured:
+            return
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "ALTER TABLE user_show_progress "
+                    "ADD COLUMN IF NOT EXISTS hidden BOOLEAN NOT NULL DEFAULT FALSE"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_user_show_progress_user_hidden_last "
+                    "ON user_show_progress (user_id, hidden, last_watched_at)"
+                )
+            )
+        _schema_ensured = True
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
+    if not _schema_ensured:
+        await ensure_runtime_schema()
     async with async_session_factory() as session:
         yield session
 

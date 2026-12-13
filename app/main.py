@@ -31,7 +31,7 @@ from app.compat.routers import (
     users as compat_users,
 )
 from app.config import get_settings
-from app.database import close_connections
+from app.database import close_connections, ensure_runtime_schema
 from app.routers import auth, backup, catalog, community, stats, tracking
 
 settings = get_settings()
@@ -39,6 +39,7 @@ settings = get_settings()
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    await ensure_runtime_schema()
     yield
     await close_connections()
 
