@@ -115,6 +115,25 @@ async def update_me(
     if body.notify_movie_releases is not None:
         user.notify_movie_releases = body.notify_movie_releases
 
+    if body.watch_region is not None:
+        user.watch_region = body.watch_region.strip().upper()
+
+    if body.streaming_subscriptions is not None:
+        deduped: list[dict[str, object]] = []
+        seen_ids: set[int] = set()
+        for sub in body.streaming_subscriptions:
+            if sub.provider_id in seen_ids:
+                continue
+            seen_ids.add(sub.provider_id)
+            deduped.append(
+                {
+                    "provider_id": sub.provider_id,
+                    "provider_name": sub.provider_name.strip(),
+                    "logo_path": sub.logo_path.strip(),
+                }
+            )
+        user.streaming_subscriptions = deduped
+
     if "tmdb_api_key" in body.model_fields_set:
         if body.tmdb_api_key:
             user.tmdb_api_key = encrypt_user_secret(body.tmdb_api_key)

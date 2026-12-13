@@ -40,6 +40,8 @@ class User(Base):
     is_private: Mapped[bool] = mapped_column(Boolean, default=False)
     notify_new_episodes: Mapped[bool] = mapped_column(Boolean, default=True)
     notify_movie_releases: Mapped[bool] = mapped_column(Boolean, default=True)
+    watch_region: Mapped[str] = mapped_column(String(8), default="US")
+    streaming_subscriptions: Mapped[list] = mapped_column(JSON, default=list)
     tmdb_api_key: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 

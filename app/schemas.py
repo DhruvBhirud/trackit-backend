@@ -76,6 +76,12 @@ class UserLoginIn(BaseModel):
         return value
 
 
+class StreamingSubscriptionItem(BaseModel):
+    provider_id: int = Field(ge=1)
+    provider_name: str = Field(min_length=1, max_length=120)
+    logo_path: str = Field(default="", max_length=255)
+
+
 class UserOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -88,6 +94,8 @@ class UserOut(BaseModel):
     is_private: bool = False
     notify_new_episodes: bool = True
     notify_movie_releases: bool = True
+    watch_region: str = "US"
+    streaming_subscriptions: list[StreamingSubscriptionItem] = []
     has_custom_tmdb_api_key: bool = False
     tmdb_api_key_masked: str | None = None
     created_at: datetime
@@ -98,6 +106,10 @@ class UserProfileUpdateIn(BaseModel):
     is_private: bool | None = None
     notify_new_episodes: bool | None = None
     notify_movie_releases: bool | None = None
+    watch_region: str | None = Field(
+        default=None, min_length=2, max_length=2, pattern=r"^[A-Za-z]{2}$"
+    )
+    streaming_subscriptions: list[StreamingSubscriptionItem] | None = None
     tmdb_api_key: str | None = Field(default=None, max_length=512)
 
     @field_validator("tmdb_api_key", mode="before")

@@ -199,6 +199,8 @@ async def _discover_with_fallback(
     upcoming: bool = False,
     parent_safe: bool = False,
     cert_country: str = "US",
+    watch_provider_ids: list[int] | None = None,
+    watch_region: str | None = None,
     fallback_query: str = "",
     page: int,
     limit: int,
@@ -211,6 +213,7 @@ async def _discover_with_fallback(
         or original_language
         or upcoming
         or parent_safe
+        or watch_provider_ids
     ):
         if not fallback_query:
             params_base = build_discover_params(media_type, sort=sort, page=1)
@@ -236,6 +239,8 @@ async def _discover_with_fallback(
         upcoming=upcoming,
         parent_safe=parent_safe,
         cert_country=cert_country,
+        watch_provider_ids=watch_provider_ids,
+        watch_region=watch_region,
         page=1,
     )
     raw, total = await _fetch_tmdb_slice(
@@ -255,6 +260,7 @@ async def _discover_with_fallback(
             or genre_ids
             or upcoming
             or parent_safe
+            or watch_provider_ids
         )
     ):
         seen_ids = {int(r["id"]) for r in raw if r.get("id") is not None}
@@ -267,6 +273,8 @@ async def _discover_with_fallback(
             upcoming=upcoming,
             parent_safe=parent_safe,
             cert_country=cert_country,
+            watch_provider_ids=watch_provider_ids,
+            watch_region=watch_region,
             page=1,
         )
         broad_data = await tmdb.discover(media_type, broad_params)
@@ -463,6 +471,8 @@ async def _fetch_discover_tmdb_raw(
     sort: str | None = None,
     parent_safe: bool = False,
     cert_country: str = "US",
+    watch_provider_ids: list[int] | None = None,
+    watch_region: str | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     is_upcoming = category == "upcoming"
     has_filters = bool(
@@ -471,6 +481,7 @@ async def _fetch_discover_tmdb_raw(
         or theme
         or sort
         or parent_safe
+        or watch_provider_ids
         or category in ("top_rated", "upcoming")
     )
     if has_filters:
@@ -509,6 +520,8 @@ async def _fetch_discover_tmdb_raw(
             upcoming=is_upcoming,
             parent_safe=parent_safe,
             cert_country=cert_country,
+            watch_provider_ids=watch_provider_ids,
+            watch_region=watch_region,
             fallback_query=theme or "",
             page=page,
             limit=limit,
@@ -611,12 +624,26 @@ async def discover_catalog(
     cert_country: str = Query(
         default="US", min_length=2, max_length=2, pattern=r"^[A-Za-z]{2}$"
     ),
+    my_subscriptions: bool = Query(default=False),
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=18, ge=1, le=50),
     db: AsyncSession = Depends(get_db),
     tmdb: TMDBClient = Depends(get_tmdb_client),
     viewer: User | None = Depends(get_optional_user),
 ) -> PaginatedOut[SearchResultItem]:
+    sub_ids: list[int] | None = None
+    sub_region: str | None = None
+    if my_subscriptions and viewer is not None:
+        raw_subs = getattr(viewer, "streaming_subscriptions", None) or []
+        parsed_ids = [
+            int(s["provider_id"])
+            for s in raw_subs
+            if isinstance(s, dict) and s.get("provider_id")
+        ]
+        if parsed_ids:
+            sub_ids = parsed_ids
+            sub_region = (getattr(viewer, "watch_region", "US") or "US").upper()
+
     if tmdb.is_configured:
         try:
             if media_type == "all":
@@ -634,6 +661,8 @@ async def discover_catalog(
                         sort=sort,
                         parent_safe=parent_safe,
                         cert_country=cert_country,
+                        watch_provider_ids=sub_ids,
+                        watch_region=sub_region,
                     ),
                     _fetch_discover_tmdb_raw(
                         tmdb,
@@ -647,6 +676,8 @@ async def discover_catalog(
                         sort=sort,
                         parent_safe=parent_safe,
                         cert_country=cert_country,
+                        watch_provider_ids=sub_ids,
+                        watch_region=sub_region,
                     ),
                 )
                 combined_raw: list[dict[str, Any]] = []
@@ -672,6 +703,8 @@ async def discover_catalog(
                 sort=sort,
                 parent_safe=parent_safe,
                 cert_country=cert_country,
+                watch_provider_ids=sub_ids,
+                watch_region=sub_region,
             )
             items = await _map_tmdb_results(
                 db, raw, forced_media_type=media_type, viewer=viewer
@@ -1143,3 +1176,66 @@ async def get_tmdb_watch_providers(
     if media_type not in ("movie", "tv"):
         raise HTTPException(status_code=400, detail="media_type must be 'movie' or 'tv'")
     return await _fetch_watch_providers(tmdb, media_type, tmdb_id, region)
+
+
+_DEFAULT_PROVIDERS: list[tuple[int, str, str, int]] = [
+    (8, "Netflix", "/pbpMk2JmcoNnQwx5JGpXngfoWtp.jpg", 1),
+    (119, "Amazon Prime Video", "/pvske1MyAoymrs5bguRfVqYiM9a.jpg", 2),
+    (122, "JioHotstar", "/8b7I3EzWGQqw09BYLP6uN68B3fM.jpg", 3),
+    (337, "Disney Plus", "/97yvRBw1GzX7fXprcF80er19ot.jpg", 4),
+    (350, "Apple TV+", "/2E03IAZsX4ZaUqM7tXlctEPMGWS.jpg", 5),
+    (1899, "Max", "/jbe4gVSfRlbPTdESXhEKpornsfu.jpg", 6),
+    (15, "Hulu", "/bxBlRPEPpMVDc4jMhSrTf2339DW.jpg", 7),
+    (531, "Paramount Plus", "/h5DcR0J2EESLitnhR8xLG1QymTE.jpg", 8),
+    (283, "Crunchyroll", "/mXeC4TrcgdU6ltE9bCBCEORwSQR.jpg", 9),
+    (237, "SonyLIV", "/odTur9ffcYj2cxK9kC4S1Q0V2G.jpg", 10),
+    (232, "Zee5", "/ajbCmwMJYU2R5zQ3c7B47z6jJ4z.jpg", 11),
+    (220, "JioCinema", "/gJ8N0S8zV3oB1eJ5m7t6d5i9t8.jpg", 12),
+    (386, "Peacock Premium", "/2aGrp1xw3qhwCYvNGAJZPdjfeeX.jpg", 13),
+    (11, "MUBI", "/bVR4Z1LCHY7gidXAJF5pDvK4nM6.jpg", 14),
+]
+
+
+@router.get("/providers", response_model=list[WatchProviderItemOut])
+async def list_watch_provider_catalog(
+    region: str = Query(default="US", min_length=2, max_length=2, pattern=r"^[A-Za-z]{2}$"),
+    tmdb: TMDBClient = Depends(get_tmdb_client),
+) -> list[WatchProviderItemOut]:
+    """List streaming providers available for a region (with curated popular fallback)."""
+    region_code = region.strip().upper() or "US"
+    by_id: dict[int, WatchProviderItemOut] = {}
+
+    if tmdb.is_configured:
+        try:
+            m_res, tv_res = await asyncio.gather(
+                tmdb.get_watch_provider_catalog("movie", region_code),
+                tmdb.get_watch_provider_catalog("tv", region_code),
+            )
+            for row in [*(m_res.get("results") or []), *(tv_res.get("results") or [])]:
+                if not isinstance(row, dict) or row.get("provider_id") is None:
+                    continue
+                pid = int(row["provider_id"])
+                prio = int(row.get("display_priority") or 999)
+                existing = by_id.get(pid)
+                if existing is None or prio < existing.display_priority:
+                    by_id[pid] = WatchProviderItemOut(
+                        provider_id=pid,
+                        provider_name=str(row.get("provider_name") or ""),
+                        logo_path=str(row.get("logo_path") or ""),
+                        display_priority=prio,
+                    )
+        except (TMDBNotConfiguredError, TMDBError):
+            pass
+
+    if not by_id:
+        for pid, name, logo, prio in _DEFAULT_PROVIDERS:
+            by_id[pid] = WatchProviderItemOut(
+                provider_id=pid,
+                provider_name=name,
+                logo_path=logo,
+                display_priority=prio,
+            )
+
+    out = list(by_id.values())
+    out.sort(key=lambda p: (p.display_priority, p.provider_name))
+    return out[:120]

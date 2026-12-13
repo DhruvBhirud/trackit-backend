@@ -153,6 +153,19 @@ async def ensure_runtime_schema() -> None:
             )
             await conn.execute(
                 text(
+                    "ALTER TABLE users "
+                    "ADD COLUMN IF NOT EXISTS watch_region VARCHAR(8) NOT NULL DEFAULT 'US'"
+                )
+            )
+            await conn.execute(
+                text(
+                    "ALTER TABLE users "
+                    "ADD COLUMN IF NOT EXISTS streaming_subscriptions "
+                    "JSONB NOT NULL DEFAULT '[]'::jsonb"
+                )
+            )
+            await conn.execute(
+                text(
                     "ALTER TABLE notifications "
                     "ADD COLUMN IF NOT EXISTS show_id INTEGER NULL "
                     "REFERENCES shows(id) ON DELETE CASCADE"

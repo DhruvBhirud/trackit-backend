@@ -1131,3 +1131,41 @@ async def test_rich_stats_breakdown_and_year_in_review(client: AsyncClient) -> N
     assert y2025["top_movies"][0]["title"] == "The Shawshank Redemption"
     assert y2025["top_shows"][0]["title"] == "Game of Thrones"
     assert y2025["top_shows"][0]["plays"] == 2
+
+
+async def test_user_streaming_subscriptions_and_provider_catalog(client: AsyncClient) -> None:
+    token, _ = await _register_and_login(client)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    cat_res = await client.get("/api/v1/catalog/providers?region=IN")
+    assert cat_res.status_code == 200
+    providers = cat_res.json()
+    assert len(providers) > 0
+    assert any(p["provider_name"] == "Netflix" for p in providers)
+
+    patch_res = await client.patch(
+        "/api/v1/auth/me",
+        headers=headers,
+        json={
+            "watch_region": "in",
+            "streaming_subscriptions": [
+                {"provider_id": 8, "provider_name": "Netflix", "logo_path": "/netflix.jpg"},
+                {"provider_id": 122, "provider_name": "JioHotstar", "logo_path": "/hotstar.jpg"},
+                {"provider_id": 8, "provider_name": "Netflix", "logo_path": "/netflix.jpg"},
+            ],
+        },
+    )
+    assert patch_res.status_code == 200
+    u = patch_res.json()
+    assert u["watch_region"] == "IN"
+    assert [s["provider_id"] for s in u["streaming_subscriptions"]] == [8, 122]
+
+    me_res = await client.get("/api/v1/auth/me", headers=headers)
+    assert me_res.status_code == 200
+    assert len(me_res.json()["streaming_subscriptions"]) == 2
+
+    disc_res = await client.get(
+        "/api/v1/catalog/discover?media_type=movie&my_subscriptions=true",
+        headers=headers,
+    )
+    assert disc_res.status_code == 200

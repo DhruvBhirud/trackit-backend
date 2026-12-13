@@ -651,6 +651,8 @@ def build_discover_params(
     upcoming: bool = False,
     parent_safe: bool = False,
     cert_country: str = "US",
+    watch_provider_ids: list[int] | None = None,
+    watch_region: str | None = None,
     page: int = 1,
 ) -> dict[str, Any]:
     """Build TMDB /discover/{media_type} query parameters."""
@@ -658,6 +660,9 @@ def build_discover_params(
         "include_adult": "false",
         "page": page,
     }
+    if watch_provider_ids:
+        params["with_watch_providers"] = "|".join(str(pid) for pid in watch_provider_ids)
+        params["watch_region"] = (watch_region or "US").strip().upper() or "US"
     if parent_safe:
         cc = (cert_country or "US").strip().upper() or "US"
         params["certification_country"] = cc

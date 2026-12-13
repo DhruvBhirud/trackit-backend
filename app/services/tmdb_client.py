@@ -255,6 +255,15 @@ class TMDBClient:
             f"/{media_type}/{tmdb_id}/watch/providers", cache_ttl=300.0
         )
 
+    async def get_watch_provider_catalog(
+        self, media_type: str = "movie", watch_region: str = "US"
+    ) -> dict[str, Any]:
+        return await self._get(
+            f"/watch/providers/{media_type}",
+            {"watch_region": watch_region.upper()},
+            cache_ttl=21600.0,
+        )
+
     async def get_title_extras(self, media_type: str, tmdb_id: int) -> dict[str, Any]:
         """Fetch credits, videos, recommendations, and maturity metadata (cached 30 min)."""
         append = (
