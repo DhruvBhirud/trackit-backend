@@ -333,6 +333,24 @@ class WatchMovieIn(BaseModel):
     watched_at: datetime | None = None
 
 
+class WatchShowIn(BaseModel):
+    watched_at: datetime | None = None
+
+
+class HistoryEntryUpdateIn(BaseModel):
+    watched_at: datetime
+
+
+class WatchHistoryItemOut(BaseModel):
+    id: int
+    item_type: str
+    watched_at: datetime
+    action: str
+    movie: MovieOut | None = None
+    show: ShowOut | None = None
+    episode: EpisodeOut | None = None
+
+
 class WatchlistAddIn(BaseModel):
     item_type: str = Field(pattern=r"^(movie|show|season|episode)$")
     item_id: int

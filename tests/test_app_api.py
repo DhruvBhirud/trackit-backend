@@ -780,3 +780,79 @@ async def test_rich_title_details_cast_trailers_and_similar(client: AsyncClient)
     assert s_data["crew"][0]["job"] == "Creator"
     assert s_data["trailers"][0]["url"] == "https://www.youtube.com/watch?v=rlR4PJn8b8I"
     assert s_data["similar"][0]["tmdb_id"] == 1400
+
+
+async def test_watch_history_timeline_backdate_edit_and_delete(client: AsyncClient) -> None:
+    token, _ = await _register_and_login(client)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    movie = (await client.post("/api/v1/catalog/movies/278/import", headers=headers)).json()
+    show = (await client.post("/api/v1/catalog/shows/1399/import", headers=headers)).json()
+    s1 = [s for s in show["seasons"] if s["tmdb_season_number"] == 1][0]
+    ep1_id = s1["episodes"][0]["id"]
+
+    # Backdate movie watch + log two plays of ep1
+    m_watch = await client.post(
+        f"/api/v1/tracking/movies/{movie['id']}/watch",
+        headers=headers,
+        json={"watched_at": "2024-05-10T18:30:00Z"},
+    )
+    assert m_watch.status_code == 200
+
+    e_watch1 = await client.post(
+        f"/api/v1/tracking/episodes/{ep1_id}/watch",
+        headers=headers,
+        json={"watched_at": "2025-01-01T12:00:00Z"},
+    )
+    e_watch2 = await client.post(
+        f"/api/v1/tracking/episodes/{ep1_id}/watch",
+        headers=headers,
+        json={"watched_at": "2026-02-02T14:00:00Z"},
+    )
+    assert e_watch1.status_code == 200
+    assert e_watch2.status_code == 200
+    ep_hist_id_1 = e_watch1.json()["history_id"]
+
+    # Chronological timeline (newest first)
+    hist_all = await client.get("/api/v1/tracking/history?page=1&limit=10", headers=headers)
+    assert hist_all.status_code == 200
+    all_data = hist_all.json()
+    assert all_data["total"] == 3
+    assert all_data["items"][0]["watched_at"].startswith("2026-02-02")
+    assert all_data["items"][0]["show"]["id"] == show["id"]
+    assert all_data["items"][2]["movie"]["id"] == movie["id"]
+    assert all_data["items"][2]["watched_at"].startswith("2024-05-10")
+
+    # Search + type filters
+    hist_mov = await client.get(
+        "/api/v1/tracking/history?item_type=movie&q=Shawshank", headers=headers
+    )
+    assert hist_mov.status_code == 200
+    assert hist_mov.json()["total"] == 1
+
+    # Edit watched_at on earlier episode play so it becomes the latest play
+    patch_resp = await client.patch(
+        f"/api/v1/tracking/history/{ep_hist_id_1}",
+        headers=headers,
+        json={"watched_at": "2026-06-15T20:00:00Z"},
+    )
+    assert patch_resp.status_code == 200
+    assert patch_resp.json()["watched_at"].startswith("2026-06-15")
+
+    prog = (
+        await client.get(f"/api/v1/tracking/shows/{show['id']}/progress", headers=headers)
+    ).json()
+    assert prog["last_watched_at"].startswith("2026-06-15")
+
+    # Deleting 1 specific rewatch play leaves the other episode play intact (still 50% progress)
+    del_resp = await client.delete(
+        f"/api/v1/tracking/history/{ep_hist_id_1}", headers=headers
+    )
+    assert del_resp.status_code == 200
+    assert del_resp.json()["removed"] == 1
+
+    prog_after = (
+        await client.get(f"/api/v1/tracking/shows/{show['id']}/progress", headers=headers)
+    ).json()
+    assert prog_after["episodes_watched"] == 1
+    assert prog_after["episode_plays"][str(ep1_id)] == 1

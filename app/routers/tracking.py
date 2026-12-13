@@ -1,7 +1,7 @@
 from datetime import UTC, date, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -21,6 +21,7 @@ from app.models import (
 )
 from app.schemas import (
     EpisodeOut,
+    HistoryEntryUpdateIn,
     MovieOut,
     MyMovieItemOut,
     MyShowItemOut,
@@ -31,16 +32,19 @@ from app.schemas import (
     ShowOut,
     ShowProgressOut,
     WatchEpisodeIn,
+    WatchHistoryItemOut,
     WatchlistAddIn,
     WatchlistItemOut,
     WatchMovieIn,
     WatchSeasonIn,
+    WatchShowIn,
     build_paginated,
 )
 from app.services.auth_service import ensure_utc
 from app.services.tracking_service import (
     HistoryService,
     get_next_episodes_for_shows,
+    resolve_watched_at,
     touch_activity,
 )
 
@@ -252,6 +256,7 @@ async def unwatch_season(
 @router.post("/shows/{show_id}/watch")
 async def watch_show(
     show_id: int,
+    body: WatchShowIn | None = None,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, int | float | str]:
@@ -275,10 +280,11 @@ async def watch_show(
     )
     aired_eps = list(ep_res.scalars().all())
     unwatched_eps = await _filter_unwatched_episodes(db, user.id, aired_eps)
+    watched_at = body.watched_at if body else None
 
     svc = HistoryService(db, user.id)
     if unwatched_eps:
-        await svc.add_episodes_bulk([(ep, None) for ep in unwatched_eps])
+        await svc.add_episodes_bulk([(ep, watched_at) for ep in unwatched_eps])
 
     await db.execute(
         delete(WatchlistItem).where(
@@ -1071,3 +1077,125 @@ async def movie_user_status(
         "watchlist_id": row.watchlist_id,
         "rating": row.rating_val,
     }
+
+
+def _to_history_item_out(row: WatchHistory) -> WatchHistoryItemOut:
+    ep = row.episode
+    show = ep.show if ep is not None else None
+    return WatchHistoryItemOut(
+        id=row.id,
+        item_type=row.item_type,
+        watched_at=ensure_utc(row.watched_at) or row.watched_at,
+        action=row.action,
+        movie=MovieOut.model_validate(row.movie) if row.movie is not None else None,
+        show=ShowOut.model_validate(show) if show is not None else None,
+        episode=EpisodeOut.model_validate(ep) if ep is not None else None,
+    )
+
+
+@router.get("/history", response_model=PaginatedOut[WatchHistoryItemOut])
+async def list_watch_history(
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=24, ge=1, le=100),
+    item_type: str | None = Query(default=None, pattern=r"^(movie|episode)$"),
+    q: str | None = Query(default=None, max_length=120),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> PaginatedOut[WatchHistoryItemOut]:
+    """Return chronological watch history plays with optional type/title filter."""
+    stmt = (
+        select(WatchHistory)
+        .options(
+            selectinload(WatchHistory.movie),
+            selectinload(WatchHistory.episode).selectinload(Episode.show),
+        )
+        .where(WatchHistory.user_id == user.id)
+    )
+    count_stmt = select(func.count(WatchHistory.id)).where(WatchHistory.user_id == user.id)
+
+    if item_type:
+        stmt = stmt.where(WatchHistory.item_type == item_type)
+        count_stmt = count_stmt.where(WatchHistory.item_type == item_type)
+
+    if q and q.strip():
+        like_q = f"%{q.strip()}%"
+        search_pred = or_(
+            Movie.title.ilike(like_q),
+            Show.name.ilike(like_q),
+            Episode.name.ilike(like_q),
+        )
+        stmt = (
+            stmt.outerjoin(Movie, WatchHistory.movie_id == Movie.id)
+            .outerjoin(Episode, WatchHistory.episode_id == Episode.id)
+            .outerjoin(Show, Episode.show_id == Show.id)
+            .where(search_pred)
+        )
+        count_stmt = (
+            count_stmt.outerjoin(Movie, WatchHistory.movie_id == Movie.id)
+            .outerjoin(Episode, WatchHistory.episode_id == Episode.id)
+            .outerjoin(Show, Episode.show_id == Show.id)
+            .where(search_pred)
+        )
+
+    total = int((await db.execute(count_stmt)).scalar_one() or 0)
+    rows = list(
+        (
+            await db.execute(
+                stmt.order_by(WatchHistory.watched_at.desc(), WatchHistory.id.desc())
+                .offset((page - 1) * limit)
+                .limit(limit)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return build_paginated(
+        [_to_history_item_out(r) for r in rows], total=total, page=page, limit=limit
+    )
+
+
+@router.patch("/history/{history_id}", response_model=WatchHistoryItemOut)
+async def update_watch_history_entry(
+    history_id: int,
+    body: HistoryEntryUpdateIn,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> WatchHistoryItemOut:
+    """Update the watched_at timestamp (backdate or edit) of a specific watch play."""
+    row = (
+        await db.execute(
+            select(WatchHistory)
+            .options(
+                selectinload(WatchHistory.movie),
+                selectinload(WatchHistory.episode).selectinload(Episode.show),
+            )
+            .where(WatchHistory.id == history_id, WatchHistory.user_id == user.id)
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="History entry not found")
+
+    row.watched_at = resolve_watched_at(body.watched_at)
+    if row.item_type == "episode" and row.episode is not None:
+        await HistoryService(db, user.id).recompute_show_progress(row.episode.show_id)
+        await touch_activity(db, user.id, "episodes_watched_at")
+    else:
+        await touch_activity(db, user.id, "movies_watched_at")
+
+    await db.commit()
+    return _to_history_item_out(row)
+
+
+@router.delete("/history/{history_id}", status_code=status.HTTP_200_OK)
+async def delete_watch_history_entry(
+    history_id: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, int]:
+    """Remove a single watch play by history ID and recompute show progress if needed."""
+    movies_del, eps_del = await HistoryService(db, user.id).remove_history_by_ids([history_id])
+    removed = movies_del + eps_del
+    if removed == 0:
+        raise HTTPException(status_code=404, detail="History entry not found")
+    await db.commit()
+    return {"removed": removed}
