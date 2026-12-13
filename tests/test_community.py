@@ -227,3 +227,143 @@ async def test_private_profile_follow_requests_and_follow_back(client: AsyncClie
         "/api/v1/community/users/bob_priv/movies", headers=alice_headers
     )
     assert denied_again.status_code == 403
+
+
+async def test_release_notifications_and_user_opt_out(client: AsyncClient, db_session):
+    from datetime import UTC, datetime, timedelta
+
+    from app.models import Episode, Movie, Season, Show, UserShowProgress, WatchlistItem
+
+    today = datetime.now(UTC).date()
+
+    # Register user
+    reg = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "username": "release_watcher",
+            "email": "release_watcher@example.com",
+            "password": "password123",
+            "display_name": "Release Watcher",
+        },
+    )
+    assert reg.status_code == 201
+    token = reg.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    assert reg.json()["user"]["notify_new_episodes"] is True
+    assert reg.json()["user"]["notify_movie_releases"] is True
+
+    # Seed a tracked show with two newly aired episodes + a watchlisted movie releasing today
+    show = Show(tmdb_id=91001, slug="the-signal", name="The Signal", overview="Sci-fi")
+    db_session.add(show)
+    await db_session.flush()
+    season = Season(show_id=show.id, tmdb_season_number=1, name="Season 1")
+    db_session.add(season)
+    await db_session.flush()
+    ep1 = Episode(
+        season_id=season.id,
+        show_id=show.id,
+        season_number=1,
+        episode_number=1,
+        name="Pilot Signal",
+        air_date=today,
+    )
+    ep2 = Episode(
+        season_id=season.id,
+        show_id=show.id,
+        season_number=1,
+        episode_number=2,
+        name="Second Wave",
+        air_date=today - timedelta(days=1),
+    )
+    ep_old = Episode(
+        season_id=season.id,
+        show_id=show.id,
+        season_number=1,
+        episode_number=3,
+        name="Way Earlier",
+        air_date=today - timedelta(days=30),
+    )
+    movie1 = Movie(
+        tmdb_id=92001,
+        slug="horizon-day",
+        title="Horizon Day",
+        release_date=today,
+    )
+    movie2 = Movie(
+        tmdb_id=92002,
+        slug="midnight-premiere",
+        title="Midnight Premiere",
+        release_date=today,
+    )
+    db_session.add_all([ep1, ep2, ep_old, movie1, movie2])
+    await db_session.flush()
+
+    user_id = reg.json()["user"]["id"]
+    db_session.add(
+        UserShowProgress(
+            user_id=user_id,
+            show_id=show.id,
+            episodes_watched=0,
+            aired_episodes=2,
+            status="plan_to_watch",
+            hidden=False,
+        )
+    )
+    db_session.add(WatchlistItem(user_id=user_id, item_type="movie", movie_id=movie1.id, rank=1))
+    await db_session.commit()
+
+    # Fetch notifications -> should generate ep1, ep2, and movie1 (NOT ep_old)
+    notifs_res = await client.get("/api/v1/community/notifications", headers=headers)
+    assert notifs_res.status_code == 200
+    payload = notifs_res.json()
+    assert payload["unread_count"] == 3
+    types = {item["type"] for item in payload["items"]}
+    assert types == {"episode_aired", "movie_released"}
+
+    ep_items = [item for item in payload["items"] if item["type"] == "episode_aired"]
+    assert {item["episode"]["episode_number"] for item in ep_items} == {1, 2}
+    assert all(item["show"]["id"] == show.id for item in ep_items)
+
+    mv_item = next(item for item in payload["items"] if item["type"] == "movie_released")
+    assert mv_item["movie"]["id"] == movie1.id
+    assert mv_item["release_date"] == today.isoformat()
+
+    # Re-syncing is idempotent (0 duplicates created)
+    sync_again = await client.post("/api/v1/community/notifications/sync-releases", headers=headers)
+    assert sync_again.status_code == 200
+    assert sync_again.json()["created"] == 0
+    assert sync_again.json()["unread_count"] == 3
+
+    # Opt out of movie release alerts via /auth/me settings
+    patch_res = await client.patch(
+        "/api/v1/auth/me",
+        headers=headers,
+        json={"notify_new_episodes": False, "notify_movie_releases": False},
+    )
+    assert patch_res.status_code == 200
+    assert patch_res.json()["notify_new_episodes"] is False
+    assert patch_res.json()["notify_movie_releases"] is False
+
+    # Add movie2 releasing today to watchlist -> should NOT create a notification while opted out
+    db_session.add(WatchlistItem(user_id=user_id, item_type="movie", movie_id=movie2.id, rank=2))
+    await db_session.commit()
+
+    sync_opted_out = await client.post(
+        "/api/v1/community/notifications/sync-releases", headers=headers
+    )
+    assert sync_opted_out.status_code == 200
+    assert sync_opted_out.json()["created"] == 0
+
+    # Re-enable movie release alerts -> movie2 notification is generated
+    re_enable = await client.patch(
+        "/api/v1/auth/me",
+        headers=headers,
+        json={"notify_movie_releases": True},
+    )
+    assert re_enable.status_code == 200
+    sync_re_enabled = await client.post(
+        "/api/v1/community/notifications/sync-releases", headers=headers
+    )
+    assert sync_re_enabled.status_code == 200
+    assert sync_re_enabled.json()["created"] == 1
+    assert sync_re_enabled.json()["unread_count"] == 4

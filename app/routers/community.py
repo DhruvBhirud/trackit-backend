@@ -29,6 +29,7 @@ from app.schemas import (
     PaginatedOut,
     PublicUserMovieOut,
     PublicUserShowOut,
+    ReleaseSyncOut,
     RemoveFollowerOut,
     ShowOut,
     UnreadCountsOut,
@@ -36,6 +37,10 @@ from app.schemas import (
     build_paginated,
 )
 from app.services.auth_service import ensure_utc
+from app.services.notification_service import (
+    maybe_sync_user_release_notifications,
+    sync_release_notifications_for_user,
+)
 
 router = APIRouter(prefix="/api/v1/community", tags=["community"])
 
@@ -604,9 +609,24 @@ async def get_unread_counts(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> UnreadCountsOut:
+    await maybe_sync_user_release_notifications(db, user)
     unread_count, pending_count = await _unread_and_pending_counts(db, user.id)
     return UnreadCountsOut(
         unread_count=unread_count, pending_requests_count=pending_count
+    )
+
+
+@router.post("/notifications/sync-releases", response_model=ReleaseSyncOut)
+async def sync_my_release_notifications(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ReleaseSyncOut:
+    created = await sync_release_notifications_for_user(db, user)
+    unread_count, pending_count = await _unread_and_pending_counts(db, user.id)
+    return ReleaseSyncOut(
+        created=created,
+        unread_count=unread_count,
+        pending_requests_count=pending_count,
     )
 
 
@@ -617,6 +637,8 @@ async def list_notifications(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> NotificationPageOut:
+    if page == 1:
+        await sync_release_notifications_for_user(db, user)
     total = int(
         (
             await db.execute(
@@ -653,6 +675,27 @@ async def list_notifications(
         for summary in await _build_user_summaries(db, actors, user):
             actor_summaries[summary.id] = summary
 
+    show_ids = sorted({n.show_id for n in rows if n.show_id is not None})
+    ep_ids = sorted({n.episode_id for n in rows if n.episode_id is not None})
+    movie_ids = sorted({n.movie_id for n in rows if n.movie_id is not None})
+
+    shows_by_id: dict[int, ShowOut] = {}
+    if show_ids:
+        show_rows = (await db.execute(select(Show).where(Show.id.in_(show_ids)))).scalars().all()
+        shows_by_id = {s.id: ShowOut.model_validate(s) for s in show_rows}
+
+    eps_by_id: dict[int, EpisodeOut] = {}
+    if ep_ids:
+        ep_rows = (await db.execute(select(Episode).where(Episode.id.in_(ep_ids)))).scalars().all()
+        eps_by_id = {e.id: EpisodeOut.model_validate(e) for e in ep_rows}
+
+    movies_by_id: dict[int, MovieOut] = {}
+    if movie_ids:
+        movie_rows = (
+            await db.execute(select(Movie).where(Movie.id.in_(movie_ids)))
+        ).scalars().all()
+        movies_by_id = {m.id: MovieOut.model_validate(m) for m in movie_rows}
+
     items = [
         NotificationOut(
             id=n.id,
@@ -660,6 +703,10 @@ async def list_notifications(
             is_read=n.is_read,
             created_at=n.created_at,
             actor=actor_summaries.get(n.actor_id) if n.actor_id is not None else None,
+            show=shows_by_id.get(n.show_id) if n.show_id is not None else None,
+            episode=eps_by_id.get(n.episode_id) if n.episode_id is not None else None,
+            movie=movies_by_id.get(n.movie_id) if n.movie_id is not None else None,
+            release_date=n.release_date,
         )
         for n in rows
     ]

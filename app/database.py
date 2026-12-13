@@ -139,6 +139,59 @@ async def ensure_runtime_schema() -> None:
                     "ON custom_list_items (list_id, position)"
                 )
             )
+            await conn.execute(
+                text(
+                    "ALTER TABLE users "
+                    "ADD COLUMN IF NOT EXISTS notify_new_episodes BOOLEAN NOT NULL DEFAULT TRUE"
+                )
+            )
+            await conn.execute(
+                text(
+                    "ALTER TABLE users "
+                    "ADD COLUMN IF NOT EXISTS notify_movie_releases BOOLEAN NOT NULL DEFAULT TRUE"
+                )
+            )
+            await conn.execute(
+                text(
+                    "ALTER TABLE notifications "
+                    "ADD COLUMN IF NOT EXISTS show_id INTEGER NULL "
+                    "REFERENCES shows(id) ON DELETE CASCADE"
+                )
+            )
+            await conn.execute(
+                text(
+                    "ALTER TABLE notifications "
+                    "ADD COLUMN IF NOT EXISTS episode_id INTEGER NULL "
+                    "REFERENCES episodes(id) ON DELETE CASCADE"
+                )
+            )
+            await conn.execute(
+                text(
+                    "ALTER TABLE notifications "
+                    "ADD COLUMN IF NOT EXISTS movie_id INTEGER NULL "
+                    "REFERENCES movies(id) ON DELETE CASCADE"
+                )
+            )
+            await conn.execute(
+                text(
+                    "ALTER TABLE notifications "
+                    "ADD COLUMN IF NOT EXISTS release_date DATE NULL"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_notifications_user_episode_aired "
+                    "ON notifications (user_id, episode_id) "
+                    "WHERE type = 'episode_aired' AND episode_id IS NOT NULL"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_notifications_user_movie_released "
+                    "ON notifications (user_id, movie_id) "
+                    "WHERE type = 'movie_released' AND movie_id IS NOT NULL"
+                )
+            )
         _schema_ensured = True
 
 

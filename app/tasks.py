@@ -8,6 +8,7 @@ from app.config import get_settings
 from app.database import async_session_factory
 from app.models import Movie, Show, utcnow
 from app.services.catalog_service import get_or_import_movie, get_or_import_show
+from app.services.notification_service import sync_all_users_release_notifications
 
 settings = get_settings()
 
@@ -21,7 +22,11 @@ celery_app.conf.beat_schedule = {
     "resync-stale-catalog-daily": {
         "task": "app.tasks.resync_stale_catalog",
         "schedule": 60 * 60 * 24,
-    }
+    },
+    "sync-release-notifications-daily": {
+        "task": "app.tasks.sync_daily_release_notifications",
+        "schedule": 60 * 60 * 24,
+    },
 }
 
 
@@ -61,3 +66,13 @@ async def _resync_stale_items() -> dict[str, int]:
 @celery_app.task(name="app.tasks.resync_stale_catalog")
 def resync_stale_catalog() -> dict[str, int]:
     return asyncio.run(_resync_stale_items())
+
+
+async def _run_release_notifications() -> dict[str, int]:
+    async with async_session_factory() as db:
+        return await sync_all_users_release_notifications(db)
+
+
+@celery_app.task(name="app.tasks.sync_daily_release_notifications")
+def sync_daily_release_notifications() -> dict[str, int]:
+    return asyncio.run(_run_release_notifications())

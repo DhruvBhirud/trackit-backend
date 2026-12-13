@@ -109,6 +109,12 @@ async def update_me(
     if body.display_name is not None:
         user.display_name = body.display_name.strip()
 
+    if body.notify_new_episodes is not None:
+        user.notify_new_episodes = body.notify_new_episodes
+
+    if body.notify_movie_releases is not None:
+        user.notify_movie_releases = body.notify_movie_releases
+
     if "tmdb_api_key" in body.model_fields_set:
         if body.tmdb_api_key:
             user.tmdb_api_key = encrypt_user_secret(body.tmdb_api_key)

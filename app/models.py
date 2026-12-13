@@ -12,6 +12,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -37,6 +38,8 @@ class User(Base):
     date_format: Mapped[str] = mapped_column(String(16), default="mdy")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     is_private: Mapped[bool] = mapped_column(Boolean, default=False)
+    notify_new_episodes: Mapped[bool] = mapped_column(Boolean, default=True)
+    notify_movie_releases: Mapped[bool] = mapped_column(Boolean, default=True)
     tmdb_api_key: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
@@ -71,6 +74,22 @@ class Notification(Base):
     __table_args__ = (
         Index("ix_notifications_user_read", "user_id", "is_read"),
         Index("ix_notifications_user_created", "user_id", "created_at"),
+        Index(
+            "uq_notifications_user_episode_aired",
+            "user_id",
+            "episode_id",
+            unique=True,
+            sqlite_where=text("type = 'episode_aired' AND episode_id IS NOT NULL"),
+            postgresql_where=text("type = 'episode_aired' AND episode_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_notifications_user_movie_released",
+            "user_id",
+            "movie_id",
+            unique=True,
+            sqlite_where=text("type = 'movie_released' AND movie_id IS NOT NULL"),
+            postgresql_where=text("type = 'movie_released' AND movie_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -78,9 +97,19 @@ class Notification(Base):
     actor_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
     )
-    type: Mapped[str] = mapped_column(
-        String(32), index=True
-    )  # "new_follower" | "follow_request" | "follow_request_accepted"
+    show_id: Mapped[int | None] = mapped_column(
+        ForeignKey("shows.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    episode_id: Mapped[int | None] = mapped_column(
+        ForeignKey("episodes.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    movie_id: Mapped[int | None] = mapped_column(
+        ForeignKey("movies.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    release_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    # "new_follower" | "follow_request" | "follow_request_accepted"
+    # | "episode_aired" | "movie_released"
+    type: Mapped[str] = mapped_column(String(32), index=True)
     is_read: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, index=True

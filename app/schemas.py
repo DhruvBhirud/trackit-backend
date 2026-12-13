@@ -86,6 +86,8 @@ class UserOut(BaseModel):
     timezone: str
     date_format: str
     is_private: bool = False
+    notify_new_episodes: bool = True
+    notify_movie_releases: bool = True
     has_custom_tmdb_api_key: bool = False
     tmdb_api_key_masked: str | None = None
     created_at: datetime
@@ -94,6 +96,8 @@ class UserOut(BaseModel):
 class UserProfileUpdateIn(BaseModel):
     display_name: str | None = Field(default=None, max_length=120)
     is_private: bool | None = None
+    notify_new_episodes: bool | None = None
+    notify_movie_releases: bool | None = None
     tmdb_api_key: str | None = Field(default=None, max_length=512)
 
     @field_validator("tmdb_api_key", mode="before")
@@ -543,10 +547,16 @@ class RemoveFollowerOut(BaseModel):
 
 class NotificationOut(BaseModel):
     id: int
-    type: str  # "new_follower" | "follow_request" | "follow_request_accepted"
+    # "new_follower" | "follow_request" | "follow_request_accepted"
+    # | "episode_aired" | "movie_released"
+    type: str
     is_read: bool
     created_at: datetime
     actor: CommunityUserSummaryOut | None = None
+    show: ShowOut | None = None
+    episode: EpisodeOut | None = None
+    movie: MovieOut | None = None
+    release_date: date | None = None
 
 
 class NotificationPageOut(PaginatedOut[NotificationOut]):
@@ -555,6 +565,12 @@ class NotificationPageOut(PaginatedOut[NotificationOut]):
 
 
 class UnreadCountsOut(BaseModel):
+    unread_count: int = 0
+    pending_requests_count: int = 0
+
+
+class ReleaseSyncOut(BaseModel):
+    created: int = 0
     unread_count: int = 0
     pending_requests_count: int = 0
 
