@@ -241,6 +241,25 @@ class TrailerVideoOut(BaseModel):
     url: str
 
 
+class SuitabilityWarningOut(BaseModel):
+    category: str
+    label: str
+    severity: str = "moderate"  # "mild" | "moderate" | "severe"
+    source: str = "tmdb"  # "dtdd" | "tmdb"
+    yes_votes: int = 0
+    no_votes: int = 0
+
+
+class ContentSuitabilityOut(BaseModel):
+    verdict: str = "unknown"  # "safe" | "caution" | "unsafe" | "unknown"
+    verdict_label: str = "Not Rated Yet"
+    certification: str | None = None
+    certification_country: str = "US"
+    safe_with_parents: bool | None = None
+    warnings: list[SuitabilityWarningOut] = []
+    sources: list[str] = []
+
+
 class MovieDetailOut(MovieOut):
     cast: list[CastMemberOut] = []
     crew: list[CrewMemberOut] = []

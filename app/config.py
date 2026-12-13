@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     celery_result_backend: str = "redis://localhost:6379/2"
     tmdb_api_key: str = ""
     tmdb_base_url: str = "https://api.themoviedb.org/3"
+    dtdd_api_key: str = ""
+    dtdd_base_url: str = "https://www.doesthedogdie.com"
     secret_key: str = "dev-secret-key-change-in-production"
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 0  # 0 = indefinite session (no JWT exp claim)

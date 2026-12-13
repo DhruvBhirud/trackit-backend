@@ -14,6 +14,7 @@ from app.models import Movie, Season, Show, User, WatchlistItem
 from app.schemas import (
     CastMemberOut,
     CatalogGenresOut,
+    ContentSuitabilityOut,
     CrewMemberOut,
     MovieDetailOut,
     MovieOut,
@@ -35,6 +36,7 @@ from app.services.catalog_search import (
     resolve_keyword_ids,
 )
 from app.services.catalog_service import get_or_import_movie, get_or_import_show, parse_date
+from app.services.suitability_service import build_content_suitability, fetch_dtdd_warnings
 from app.services.tmdb_client import TMDBClient, TMDBError, TMDBNotConfiguredError
 
 router = APIRouter(prefix="/api/v1/catalog", tags=["catalog"])
@@ -195,12 +197,21 @@ async def _discover_with_fallback(
     original_language: str | None = None,
     sort: str | None = None,
     upcoming: bool = False,
+    parent_safe: bool = False,
+    cert_country: str = "US",
     fallback_query: str = "",
     page: int,
     limit: int,
 ) -> tuple[list[dict[str, Any]], int]:
     """Fetch TMDB /discover results, broadening sparse keyword matches on page 1."""
-    if not (genre_ids or keyword_ids or origin_country or original_language or upcoming):
+    if not (
+        genre_ids
+        or keyword_ids
+        or origin_country
+        or original_language
+        or upcoming
+        or parent_safe
+    ):
         if not fallback_query:
             params_base = build_discover_params(media_type, sort=sort, page=1)
             return await _fetch_tmdb_slice(
@@ -223,6 +234,8 @@ async def _discover_with_fallback(
         original_language=original_language,
         sort=sort,
         upcoming=upcoming,
+        parent_safe=parent_safe,
+        cert_country=cert_country,
         page=1,
     )
     raw, total = await _fetch_tmdb_slice(
@@ -235,7 +248,14 @@ async def _discover_with_fallback(
         page == 1
         and len(raw) < min(4, limit)
         and has_keyword_filter
-        and (fallback_genres or origin_country or original_language or genre_ids or upcoming)
+        and (
+            fallback_genres
+            or origin_country
+            or original_language
+            or genre_ids
+            or upcoming
+            or parent_safe
+        )
     ):
         seen_ids = {int(r["id"]) for r in raw if r.get("id") is not None}
         broad_params = build_discover_params(
@@ -245,6 +265,8 @@ async def _discover_with_fallback(
             original_language=original_language,
             sort=sort,
             upcoming=upcoming,
+            parent_safe=parent_safe,
+            cert_country=cert_country,
             page=1,
         )
         broad_data = await tmdb.discover(media_type, broad_params)
@@ -439,10 +461,17 @@ async def _fetch_discover_tmdb_raw(
     country: str | None = None,
     theme: str | None = None,
     sort: str | None = None,
+    parent_safe: bool = False,
+    cert_country: str = "US",
 ) -> tuple[list[dict[str, Any]], int]:
     is_upcoming = category == "upcoming"
     has_filters = bool(
-        genre or country or theme or sort or category in ("top_rated", "upcoming")
+        genre
+        or country
+        or theme
+        or sort
+        or parent_safe
+        or category in ("top_rated", "upcoming")
     )
     if has_filters:
         movie_genres, tv_genres = await get_genre_catalog(tmdb)
@@ -478,6 +507,8 @@ async def _fetch_discover_tmdb_raw(
             origin_country=country,
             sort=effective_sort,
             upcoming=is_upcoming,
+            parent_safe=parent_safe,
+            cert_country=cert_country,
             fallback_query=theme or "",
             page=page,
             limit=limit,
@@ -576,6 +607,10 @@ async def discover_catalog(
     sort: str | None = Query(
         default=None, pattern=r"^(popular|top_rated|newest|soonest)$"
     ),
+    parent_safe: bool = Query(default=False),
+    cert_country: str = Query(
+        default="US", min_length=2, max_length=2, pattern=r"^[A-Za-z]{2}$"
+    ),
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=18, ge=1, le=50),
     db: AsyncSession = Depends(get_db),
@@ -597,6 +632,8 @@ async def discover_catalog(
                         country=country,
                         theme=theme,
                         sort=sort,
+                        parent_safe=parent_safe,
+                        cert_country=cert_country,
                     ),
                     _fetch_discover_tmdb_raw(
                         tmdb,
@@ -608,6 +645,8 @@ async def discover_catalog(
                         country=country,
                         theme=theme,
                         sort=sort,
+                        parent_safe=parent_safe,
+                        cert_country=cert_country,
                     ),
                 )
                 combined_raw: list[dict[str, Any]] = []
@@ -631,6 +670,8 @@ async def discover_catalog(
                 country=country,
                 theme=theme,
                 sort=sort,
+                parent_safe=parent_safe,
+                cert_country=cert_country,
             )
             items = await _map_tmdb_results(
                 db, raw, forced_media_type=media_type, viewer=viewer
@@ -948,6 +989,69 @@ async def get_show(
             "trailers": trailers,
             "similar": similar,
         }
+    )
+
+
+async def _fetch_tmdb_suitability_raw(
+    tmdb: TMDBClient, media_type: str, tmdb_id: int
+) -> dict[str, Any]:
+    if not tmdb.is_configured or not tmdb_id:
+        return {}
+    try:
+        return await tmdb.get_title_extras(media_type, tmdb_id)
+    except (TMDBNotConfiguredError, TMDBError):
+        return {}
+
+
+@router.get("/movies/{movie_id}/suitability", response_model=ContentSuitabilityOut)
+async def get_movie_suitability(
+    movie_id: int,
+    region: str = Query(default="US", min_length=2, max_length=2, pattern=r"^[A-Za-z]{2}$"),
+    db: AsyncSession = Depends(get_db),
+    tmdb: TMDBClient = Depends(get_tmdb_client),
+) -> ContentSuitabilityOut:
+    """On-demand Parent-Safe & trigger check for a movie (TMDB certifications + DTDD)."""
+    movie = (await db.execute(select(Movie).where(Movie.id == movie_id))).scalar_one_or_none()
+    if movie is None:
+        raise HTTPException(status_code=404, detail="Movie not found")
+
+    tmdb_raw, (dtdd_warnings, dtdd_used) = await asyncio.gather(
+        _fetch_tmdb_suitability_raw(tmdb, "movie", movie.tmdb_id),
+        fetch_dtdd_warnings(movie.imdb_id),
+    )
+    return build_content_suitability(
+        "movie",
+        tmdb_raw,
+        region=region,
+        dtdd_warnings=dtdd_warnings,
+        dtdd_used=dtdd_used,
+    )
+
+
+@router.get("/shows/{show_id}/suitability", response_model=ContentSuitabilityOut)
+async def get_show_suitability(
+    show_id: int,
+    region: str = Query(default="US", min_length=2, max_length=2, pattern=r"^[A-Za-z]{2}$"),
+    season: int | None = Query(default=None, ge=0),
+    episode: int | None = Query(default=None, ge=1),
+    db: AsyncSession = Depends(get_db),
+    tmdb: TMDBClient = Depends(get_tmdb_client),
+) -> ContentSuitabilityOut:
+    """On-demand Parent-Safe & trigger check for a show or specific episode."""
+    show = (await db.execute(select(Show).where(Show.id == show_id))).scalar_one_or_none()
+    if show is None:
+        raise HTTPException(status_code=404, detail="Show not found")
+
+    tmdb_raw, (dtdd_warnings, dtdd_used) = await asyncio.gather(
+        _fetch_tmdb_suitability_raw(tmdb, "tv", show.tmdb_id),
+        fetch_dtdd_warnings(show.imdb_id, season=season, episode=episode),
+    )
+    return build_content_suitability(
+        "tv",
+        tmdb_raw,
+        region=region,
+        dtdd_warnings=dtdd_warnings,
+        dtdd_used=dtdd_used,
     )
 
 

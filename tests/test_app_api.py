@@ -956,3 +956,121 @@ async def test_custom_lists_crud_reorder_and_privacy(client: AsyncClient) -> Non
 
     del_list = await client.delete(f"/api/v1/lists/{priv_list['id']}", headers=headers1)
     assert del_list.status_code == 204
+
+
+async def test_on_demand_suitability_and_parent_safe_discover(
+    client: AsyncClient, monkeypatch
+) -> None:
+    import httpx
+
+    from app.config import get_settings
+    from app.services import suitability_service
+
+    suitability_service.clear_dtdd_caches()
+    fake_redis_store: dict[str, str] = {}
+
+    class FakeRedis:
+        async def get(self, key: str):
+            return fake_redis_store.get(key)
+
+        async def set(self, key: str, value: str, ex=None):
+            fake_redis_store[key] = value
+            return True
+
+    monkeypatch.setattr(suitability_service, "get_redis", lambda: FakeRedis())
+    token, _ = await _register_and_login(client)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    movie = (await client.post("/api/v1/catalog/movies/278/import", headers=headers)).json()
+    show = (await client.post("/api/v1/catalog/shows/1399/import", headers=headers)).json()
+
+    dtdd_requests: list[str] = []
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aclose(self):
+            return None
+
+        async def get(self, url: str, params=None, headers=None):
+            dtdd_requests.append(f"{url}?{params}")
+            if url == "/dddsearch":
+                return httpx.Response(
+                    200,
+                    json={"items": [{"id": 505, "imdbId": "tt0111161"}]},
+                )
+            if url == "/media/505":
+                if params and params.get("index1") == 1 and params.get("index2") == 2:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "topicItemStats": [
+                                {"yesSum": 14, "noSum": 2, "topic": {"name": "Nudity"}},
+                            ]
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "topicItemStats": [
+                            {
+                                "yesSum": 18,
+                                "noSum": 1,
+                                "topic": {"name": "Gore and graphic violence"},
+                            },
+                            {"yesSum": 1, "noSum": 10, "topic": {"name": "Nudity"}},
+                        ]
+                    },
+                )
+            return httpx.Response(404, json={})
+
+    monkeypatch.setenv("DTDD_API_KEY", "fake-dtdd-key")
+    get_settings.cache_clear()
+    monkeypatch.setattr(suitability_service.httpx, "AsyncClient", FakeAsyncClient)
+
+    try:
+        # Opening normal movie/show detail views must NOT hit DTDD!
+        m_detail = await client.get(f"/api/v1/catalog/movies/{movie['id']}", headers=headers)
+        s_detail = await client.get(f"/api/v1/catalog/shows/{show['id']}", headers=headers)
+        assert m_detail.status_code == 200
+        assert s_detail.status_code == 200
+        assert dtdd_requests == []
+
+        # Explicitly clicking "Reveal" hits /suitability -> queries DTDD + combines TMDB
+        m_suit = await client.get(f"/api/v1/catalog/movies/{movie['id']}/suitability")
+        assert m_suit.status_code == 200
+        m_data = m_suit.json()
+        assert "dtdd" in m_data["sources"]
+        assert "tmdb" in m_data["sources"]
+        assert any(w["category"] == "violence_gore" for w in m_data["warnings"])
+        assert len(dtdd_requests) == 2
+
+        # Repeated reveal uses cached DTDD data -> zero extra DTDD HTTP requests
+        m_suit_cached = await client.get(f"/api/v1/catalog/movies/{movie['id']}/suitability")
+        assert m_suit_cached.status_code == 200
+        assert len(dtdd_requests) == 2
+
+        # Episode-level reveal sends index1 & index2 on DTDD /media/{id}
+        ep_suit = await client.get(
+            f"/api/v1/catalog/shows/{show['id']}/suitability?season=1&episode=2"
+        )
+        assert ep_suit.status_code == 200
+        ep_data = ep_suit.json()
+        assert ep_data["verdict"] == "unsafe"
+        assert ep_data["safe_with_parents"] is False
+        assert any(w["category"] == "sex_nudity" for w in ep_data["warnings"])
+
+        # Discover Parent-Safe filter succeeds cleanly
+        safe_disc = await client.get("/api/v1/catalog/discover?media_type=movie&parent_safe=true")
+        assert safe_disc.status_code == 200
+    finally:
+        monkeypatch.delenv("DTDD_API_KEY", raising=False)
+        get_settings.cache_clear()
+        suitability_service.clear_dtdd_caches()

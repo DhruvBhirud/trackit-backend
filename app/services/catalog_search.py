@@ -620,6 +620,26 @@ def parse_smart_search_query(
     )
 
 
+_PARENT_SAFE_MOVIE_CERTS = {
+    "US": "PG-13",
+    "CA": "PG",
+    "GB": "12A",
+    "AU": "PG",
+    "DE": "12",
+    "FR": "12",
+    "IN": "UA",
+}
+_PARENT_SAFE_TV_CERTS = {
+    "US": "TV-PG",
+    "CA": "PG",
+    "GB": "12",
+    "AU": "PG",
+    "DE": "12",
+    "FR": "12",
+    "IN": "U/A 13+",
+}
+
+
 def build_discover_params(
     media_type: str,
     *,
@@ -629,6 +649,8 @@ def build_discover_params(
     original_language: str | None = None,
     sort: str | None = None,
     upcoming: bool = False,
+    parent_safe: bool = False,
+    cert_country: str = "US",
     page: int = 1,
 ) -> dict[str, Any]:
     """Build TMDB /discover/{media_type} query parameters."""
@@ -636,6 +658,13 @@ def build_discover_params(
         "include_adult": "false",
         "page": page,
     }
+    if parent_safe:
+        cc = (cert_country or "US").strip().upper() or "US"
+        params["certification_country"] = cc
+        if media_type == "movie":
+            params["certification.lte"] = _PARENT_SAFE_MOVIE_CERTS.get(cc, "PG-13")
+        else:
+            params["certification.lte"] = _PARENT_SAFE_TV_CERTS.get(cc, "TV-PG")
     if upcoming:
         tomorrow = (date.today() + timedelta(days=1)).isoformat()
         horizon = (date.today() + timedelta(days=365)).isoformat()
