@@ -216,6 +216,7 @@ class UserShowProgress(Base):
     __table_args__ = (
         UniqueConstraint("user_id", "show_id", name="uq_user_show_progress"),
         Index("ix_user_show_progress_user_status_last", "user_id", "status", "last_watched_at"),
+        Index("ix_user_show_progress_user_hidden_last", "user_id", "hidden", "last_watched_at"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -225,6 +226,7 @@ class UserShowProgress(Base):
     aired_episodes: Mapped[int] = mapped_column(Integer, default=0)
     progress_percent: Mapped[float] = mapped_column(Float, default=0.0)
     status: Mapped[str] = mapped_column(String(32), default="watching")
+    hidden: Mapped[bool] = mapped_column(Boolean, default=False)
     last_watched_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

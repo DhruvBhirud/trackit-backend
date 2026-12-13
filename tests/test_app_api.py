@@ -572,3 +572,83 @@ async def test_access_token_is_indefinite_by_default(client: AsyncClient, monkey
     finally:
         monkeypatch.undo()
         get_settings.cache_clear()
+
+
+async def test_up_next_and_hide_unhide_show(client: AsyncClient) -> None:
+    token, _ = await _register_and_login(client)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Import two shows: 1399 (Game of Thrones) and 1400
+    show1 = (await client.post("/api/v1/catalog/shows/1399/import", headers=headers)).json()
+    show2 = (await client.post("/api/v1/catalog/shows/1400/import", headers=headers)).json()
+
+    s1_show1 = [s for s in show1["seasons"] if s["tmdb_season_number"] == 1][0]
+    s1_show2 = [s for s in show2["seasons"] if s["tmdb_season_number"] == 1][0]
+
+    # Empty Up Next before watching anything
+    up0 = await client.get("/api/v1/tracking/up-next", headers=headers)
+    assert up0.status_code == 200
+    assert up0.json()["total"] == 0
+
+    # Watch S1E1 of show1 at an older timestamp, then S1E1 of show2 more recently
+    w1 = await client.post(
+        f"/api/v1/tracking/episodes/{s1_show1['episodes'][0]['id']}/watch",
+        headers=headers,
+        json={"watched_at": "2026-12-01T10:00:00Z"},
+    )
+    assert w1.status_code == 200
+
+    w2 = await client.post(
+        f"/api/v1/tracking/episodes/{s1_show2['episodes'][0]['id']}/watch",
+        headers=headers,
+        json={"watched_at": "2026-12-02T10:00:00Z"},
+    )
+    assert w2.status_code == 200
+
+    # Up Next returns both shows sorted by last_watched descending (show2 then show1)
+    up1 = await client.get("/api/v1/tracking/up-next", headers=headers)
+    assert up1.status_code == 200
+    up1_data = up1.json()
+    assert up1_data["total"] == 2
+    assert [item["show"]["id"] for item in up1_data["items"]] == [show2["id"], show1["id"]]
+    assert up1_data["items"][0]["progress"]["next_episode"]["episode_number"] == 2
+    assert up1_data["items"][0]["progress"]["hidden"] is False
+
+    # Hide/Drop show2
+    hide_resp = await client.post(f"/api/v1/tracking/shows/{show2['id']}/hide", headers=headers)
+    assert hide_resp.status_code == 200
+    assert hide_resp.json()["hidden"] is True
+
+    # Up Next now excludes dropped show2
+    up2 = await client.get("/api/v1/tracking/up-next", headers=headers)
+    assert up2.status_code == 200
+    assert [item["show"]["id"] for item in up2.json()["items"]] == [show1["id"]]
+
+    # my-shows excludes hidden by default, includes under status=hidden or include_hidden=true
+    my_default = await client.get("/api/v1/tracking/my-shows", headers=headers)
+    assert [item["show"]["id"] for item in my_default.json()["items"]] == [show1["id"]]
+
+    my_hidden = await client.get("/api/v1/tracking/my-shows?status=hidden", headers=headers)
+    assert my_hidden.status_code == 200
+    assert [item["show"]["id"] for item in my_hidden.json()["items"]] == [show2["id"]]
+    assert my_hidden.json()["items"][0]["progress"]["hidden"] is True
+
+    prog2 = await client.get(f"/api/v1/tracking/shows/{show2['id']}/progress", headers=headers)
+    assert prog2.status_code == 200
+    assert prog2.json()["hidden"] is True
+
+    # Unhide/Restore show2
+    unhide_resp = await client.delete(f"/api/v1/tracking/shows/{show2['id']}/hide", headers=headers)
+    assert unhide_resp.status_code == 200
+    assert unhide_resp.json()["hidden"] is False
+
+    up3 = await client.get("/api/v1/tracking/up-next", headers=headers)
+    assert [item["show"]["id"] for item in up3.json()["items"]] == [show2["id"], show1["id"]]
+
+    # Completing show1 removes it from Up Next (no next aired episode left)
+    await client.post(
+        f"/api/v1/tracking/episodes/{s1_show1['episodes'][1]['id']}/watch",
+        headers=headers,
+    )
+    up4 = await client.get("/api/v1/tracking/up-next", headers=headers)
+    assert [item["show"]["id"] for item in up4.json()["items"]] == [show2["id"]]

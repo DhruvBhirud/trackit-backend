@@ -223,12 +223,19 @@ class ShowProgressOut(BaseModel):
     total_episodes: int
     progress_percent: float
     status: str
+    hidden: bool = False
     last_watched_at: datetime | None
     next_episode: EpisodeOut | None = None
     watched_episode_ids: list[int] = []
     episode_plays: dict[int, int] = {}
     watchlist_id: int | None = None
     rating: int | None = None
+
+
+class ShowHiddenOut(BaseModel):
+    show_id: int
+    hidden: bool
+    status: str
 
 
 class MyShowItemOut(BaseModel):

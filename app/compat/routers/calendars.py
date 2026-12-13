@@ -33,7 +33,10 @@ async def my_shows_calendar(
     prog_ids = set(
         (
             await db.execute(
-                select(UserShowProgress.show_id).where(UserShowProgress.user_id == user.id)
+                select(UserShowProgress.show_id).where(
+                    UserShowProgress.user_id == user.id,
+                    UserShowProgress.hidden.is_(False),
+                )
             )
         )
         .scalars()

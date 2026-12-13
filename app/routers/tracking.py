@@ -1,3 +1,5 @@
+from datetime import UTC, date, datetime
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +27,7 @@ from app.schemas import (
     PaginatedOut,
     RatingIn,
     RatingOut,
+    ShowHiddenOut,
     ShowOut,
     ShowProgressOut,
     WatchEpisodeIn,
@@ -34,11 +37,14 @@ from app.schemas import (
     WatchSeasonIn,
     build_paginated,
 )
+from app.services.auth_service import ensure_utc
 from app.services.tracking_service import (
     HistoryService,
     get_next_episodes_for_shows,
     touch_activity,
 )
+
+_MIN_UTC_DT = datetime(1970, 1, 1, tzinfo=UTC)
 
 router = APIRouter(prefix="/api/v1/tracking", tags=["tracking"])
 
@@ -501,6 +507,7 @@ async def get_show_progress(
         total_episodes=show.total_episodes,
         progress_percent=pct,
         status=prog_status,
+        hidden=detail["hidden"],
         last_watched_at=detail["last_watched_at"],
         next_episode=(
             EpisodeOut.model_validate(detail["next_episode"])
@@ -512,6 +519,177 @@ async def get_show_progress(
         watchlist_id=watchlist_id,
         rating=rating_val,
     )
+
+
+async def _hydrate_my_show_items(
+    db: AsyncSession,
+    user_id: int,
+    rows: list[UserShowProgress],
+    next_ep_map: dict[int, Episode | None] | None = None,
+) -> list[MyShowItemOut]:
+    show_ids = [prog.show_id for prog in rows if prog.show is not None]
+    if next_ep_map is None:
+        next_ep_map = await get_next_episodes_for_shows(db, user_id, show_ids)
+    wl_show_map: dict[int, int] = {}
+    if show_ids:
+        wl_show_rows = (
+            await db.execute(
+                select(WatchlistItem.show_id, WatchlistItem.id).where(
+                    WatchlistItem.user_id == user_id,
+                    WatchlistItem.item_type == "show",
+                    WatchlistItem.show_id.in_(show_ids),
+                )
+            )
+        ).all()
+        wl_show_map = {row.show_id: row.id for row in wl_show_rows if row.show_id is not None}
+
+    items: list[MyShowItemOut] = []
+    for prog in rows:
+        if prog.show is None:
+            continue
+        next_ep = next_ep_map.get(prog.show.id)
+        items.append(
+            MyShowItemOut(
+                show=ShowOut.model_validate(prog.show),
+                progress=ShowProgressOut(
+                    show_id=prog.show.id,
+                    episodes_watched=prog.episodes_watched,
+                    aired_episodes=prog.aired_episodes,
+                    total_episodes=prog.show.total_episodes,
+                    progress_percent=prog.progress_percent,
+                    status=prog.status,
+                    hidden=prog.hidden,
+                    last_watched_at=prog.last_watched_at,
+                    next_episode=(
+                        EpisodeOut.model_validate(next_ep) if next_ep is not None else None
+                    ),
+                    watchlist_id=wl_show_map.get(prog.show.id),
+                ),
+            )
+        )
+    return items
+
+
+@router.post("/shows/{show_id}/hide", response_model=ShowHiddenOut)
+async def hide_show(
+    show_id: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ShowHiddenOut:
+    """Mark a show as hidden/dropped from Up Next and active show tracking."""
+    show_exists = (
+        await db.execute(select(Show.id).where(Show.id == show_id))
+    ).scalar_one_or_none()
+    if show_exists is None:
+        raise HTTPException(status_code=404, detail="Show not found")
+
+    prog = (
+        await db.execute(
+            select(UserShowProgress).where(
+                UserShowProgress.user_id == user.id,
+                UserShowProgress.show_id == show_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if prog is None:
+        prog = await HistoryService(db, user.id).recompute_show_progress(show_id)
+    prog.hidden = True
+    await touch_activity(db, user.id)
+    await db.commit()
+    return ShowHiddenOut(show_id=show_id, hidden=True, status=prog.status)
+
+
+@router.delete("/shows/{show_id}/hide", response_model=ShowHiddenOut)
+async def unhide_show(
+    show_id: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ShowHiddenOut:
+    """Restore a previously hidden/dropped show back to Up Next and active tracking."""
+    show_exists = (
+        await db.execute(select(Show.id).where(Show.id == show_id))
+    ).scalar_one_or_none()
+    if show_exists is None:
+        raise HTTPException(status_code=404, detail="Show not found")
+
+    prog = (
+        await db.execute(
+            select(UserShowProgress).where(
+                UserShowProgress.user_id == user.id,
+                UserShowProgress.show_id == show_id,
+            )
+        )
+    ).scalar_one_or_none()
+    status_val = "plan_to_watch"
+    if prog is not None:
+        prog.hidden = False
+        status_val = prog.status
+        await touch_activity(db, user.id)
+        await db.commit()
+    return ShowHiddenOut(show_id=show_id, hidden=False, status=status_val)
+
+
+@router.get("/up-next", response_model=PaginatedOut[MyShowItemOut])
+async def get_up_next(
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=24, ge=1, le=100),
+    sort: str = Query(default="last_watched", pattern=r"^(last_watched|air_date)$"),
+    q: str | None = Query(default=None, max_length=120),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> PaginatedOut[MyShowItemOut]:
+    """Return active non-dropped shows that have a next aired unwatched episode."""
+    stmt = (
+        select(UserShowProgress)
+        .options(selectinload(UserShowProgress.show))
+        .where(
+            UserShowProgress.user_id == user.id,
+            UserShowProgress.hidden.is_(False),
+            UserShowProgress.episodes_watched > 0,
+        )
+    )
+    if q and q.strip():
+        like_q = f"%{q.strip()}%"
+        stmt = stmt.join(Show, UserShowProgress.show_id == Show.id).where(
+            Show.name.ilike(like_q)
+        )
+
+    rows = list((await db.execute(stmt)).scalars().all())
+    show_ids = [prog.show_id for prog in rows if prog.show is not None]
+    next_ep_map = await get_next_episodes_for_shows(db, user.id, show_ids)
+
+    active_pairs: list[tuple[UserShowProgress, Episode]] = []
+    for prog in rows:
+        if prog.show is None:
+            continue
+        next_ep = next_ep_map.get(prog.show.id)
+        if next_ep is not None:
+            active_pairs.append((prog, next_ep))
+
+    if sort == "air_date":
+        active_pairs.sort(
+            key=lambda pair: (
+                pair[1].air_date or date.min,
+                ensure_utc(pair[0].last_watched_at) or _MIN_UTC_DT,
+                pair[0].id,
+            ),
+            reverse=True,
+        )
+    else:
+        active_pairs.sort(
+            key=lambda pair: (
+                ensure_utc(pair[0].last_watched_at) or _MIN_UTC_DT,
+                pair[1].air_date or date.min,
+                pair[0].id,
+            ),
+            reverse=True,
+        )
+
+    total = len(active_pairs)
+    offset = (page - 1) * limit
+    paged_rows = [prog for prog, _ in active_pairs[offset : offset + limit]]
+    items = await _hydrate_my_show_items(db, user.id, paged_rows, next_ep_map=next_ep_map)
+    return build_paginated(items, total=total, page=page, limit=limit)
 
 
 @router.get("/shows/{show_id}/next-episode", response_model=EpisodeOut | None)
@@ -536,8 +714,9 @@ async def get_my_shows(
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=24, ge=1, le=100),
     status_filter: str | None = Query(
-        default=None, alias="status", pattern=r"^(watching|completed|plan_to_watch)$"
+        default=None, alias="status", pattern=r"^(watching|completed|plan_to_watch|hidden)$"
     ),
+    include_hidden: bool = Query(default=False),
     q: str | None = Query(default=None, max_length=120),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -550,9 +729,16 @@ async def get_my_shows(
     count_stmt = select(func.count(UserShowProgress.id)).where(
         UserShowProgress.user_id == user.id
     )
-    if status_filter:
-        stmt = stmt.where(UserShowProgress.status == status_filter)
-        count_stmt = count_stmt.where(UserShowProgress.status == status_filter)
+    if status_filter == "hidden":
+        stmt = stmt.where(UserShowProgress.hidden.is_(True))
+        count_stmt = count_stmt.where(UserShowProgress.hidden.is_(True))
+    else:
+        if status_filter:
+            stmt = stmt.where(UserShowProgress.status == status_filter)
+            count_stmt = count_stmt.where(UserShowProgress.status == status_filter)
+        if not include_hidden:
+            stmt = stmt.where(UserShowProgress.hidden.is_(False))
+            count_stmt = count_stmt.where(UserShowProgress.hidden.is_(False))
     if q and q.strip():
         like_q = f"%{q.strip()}%"
         stmt = stmt.join(Show, UserShowProgress.show_id == Show.id).where(
@@ -577,44 +763,7 @@ async def get_my_shows(
         .scalars()
         .all()
     )
-    show_ids = [prog.show_id for prog in rows if prog.show is not None]
-    next_ep_map = await get_next_episodes_for_shows(db, user.id, show_ids)
-    wl_show_map: dict[int, int] = {}
-    if show_ids:
-        wl_show_rows = (
-            await db.execute(
-                select(WatchlistItem.show_id, WatchlistItem.id).where(
-                    WatchlistItem.user_id == user.id,
-                    WatchlistItem.item_type == "show",
-                    WatchlistItem.show_id.in_(show_ids),
-                )
-            )
-        ).all()
-        wl_show_map = {row.show_id: row.id for row in wl_show_rows if row.show_id is not None}
-
-    items: list[MyShowItemOut] = []
-    for prog in rows:
-        if prog.show is None:
-            continue
-        next_ep = next_ep_map.get(prog.show.id)
-        items.append(
-            MyShowItemOut(
-                show=ShowOut.model_validate(prog.show),
-                progress=ShowProgressOut(
-                    show_id=prog.show.id,
-                    episodes_watched=prog.episodes_watched,
-                    aired_episodes=prog.aired_episodes,
-                    total_episodes=prog.show.total_episodes,
-                    progress_percent=prog.progress_percent,
-                    status=prog.status,
-                    last_watched_at=prog.last_watched_at,
-                    next_episode=(
-                        EpisodeOut.model_validate(next_ep) if next_ep is not None else None
-                    ),
-                    watchlist_id=wl_show_map.get(prog.show.id),
-                ),
-            )
-        )
+    items = await _hydrate_my_show_items(db, user.id, rows)
     return build_paginated(items, total=total, page=page, limit=limit)
 
 

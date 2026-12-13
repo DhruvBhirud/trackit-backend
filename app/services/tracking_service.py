@@ -439,6 +439,7 @@ class HistoryService:
             "aired": total_aired,
             "completed": total_completed,
             "last_watched_at": overall_last_watched,
+            "hidden": bool(prog_row.hidden) if prog_row else False,
             "reset_at": ensure_utc(prog_row.reset_at) if prog_row else None,
             "seasons": seasons_out,
             "hidden_seasons": [],
