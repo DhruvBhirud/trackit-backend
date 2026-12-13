@@ -1,3 +1,6 @@
+from typing import Any
+
+import pytest
 from httpx import AsyncClient
 
 
@@ -1169,3 +1172,61 @@ async def test_user_streaming_subscriptions_and_provider_catalog(client: AsyncCl
         headers=headers,
     )
     assert disc_res.status_code == 200
+
+
+async def test_on_the_fly_tmdb_detail_checks_db_then_imports(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.conftest import MockTMDBClient
+
+    movie_calls = 0
+    show_calls = 0
+    orig_get_movie = MockTMDBClient.get_movie
+    orig_get_show = MockTMDBClient.get_show
+
+    async def tracked_get_movie(self: MockTMDBClient, tmdb_id: int) -> dict[str, Any]:
+        nonlocal movie_calls
+        movie_calls += 1
+        return await orig_get_movie(self, tmdb_id)
+
+    async def tracked_get_show(self: MockTMDBClient, tmdb_id: int) -> dict[str, Any]:
+        nonlocal show_calls
+        show_calls += 1
+        return await orig_get_show(self, tmdb_id)
+
+    monkeypatch.setattr(MockTMDBClient, "get_movie", tracked_get_movie)
+    monkeypatch.setattr(MockTMDBClient, "get_show", tracked_get_show)
+
+    # First detail fetch by TMDB ID imports movie on the fly (even unauthenticated)
+    m_res1 = await client.get("/api/v1/catalog/tmdb/movies/278")
+    assert m_res1.status_code == 200
+    m1 = m_res1.json()
+    assert m1["tmdb_id"] == 278
+    assert m1["title"] == "The Shawshank Redemption"
+    assert m1["id"] > 0
+    assert movie_calls == 1
+
+    # Second fetch finds it in DB -> zero extra TMDB get_movie calls
+    m_res2 = await client.get("/api/v1/catalog/tmdb/movies/278")
+    assert m_res2.status_code == 200
+    assert m_res2.json()["id"] == m1["id"]
+    assert movie_calls == 1
+
+    # First detail fetch by TMDB ID imports show + seasons on the fly
+    s_res1 = await client.get("/api/v1/catalog/tmdb/shows/1399")
+    assert s_res1.status_code == 200
+    s1 = s_res1.json()
+    assert s1["tmdb_id"] == 1399
+    assert s1["name"] == "Game of Thrones"
+    assert len(s1["seasons"]) >= 1
+    assert show_calls == 1
+
+    # Second fetch finds show in DB -> zero extra TMDB get_show calls
+    s_res2 = await client.get("/api/v1/catalog/tmdb/shows/1399")
+    assert s_res2.status_code == 200
+    assert s_res2.json()["id"] == s1["id"]
+    assert show_calls == 1
+
+    # Missing TMDB ID returns 404
+    missing_res = await client.get("/api/v1/catalog/tmdb/movies/9999999")
+    assert missing_res.status_code == 404

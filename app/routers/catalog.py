@@ -972,17 +972,12 @@ async def _fetch_title_extras(
     return cast, crew, trailers, similar
 
 
-@router.get("/movies/{movie_id}", response_model=MovieDetailOut)
-async def get_movie(
-    movie_id: int,
-    db: AsyncSession = Depends(get_db),
-    tmdb: TMDBClient = Depends(get_tmdb_client),
-    viewer: User | None = Depends(get_optional_user),
+async def _build_movie_detail(
+    db: AsyncSession,
+    tmdb: TMDBClient,
+    movie: Movie,
+    viewer: User | None,
 ) -> MovieDetailOut:
-    res = await db.execute(select(Movie).where(Movie.id == movie_id))
-    movie = res.scalar_one_or_none()
-    if movie is None:
-        raise HTTPException(status_code=404, detail="Movie not found")
     base = MovieOut.model_validate(movie)
     cast, crew, trailers, similar = await _fetch_title_extras(
         db, tmdb, "movie", movie.tmdb_id, viewer
@@ -994,6 +989,57 @@ async def get_movie(
         trailers=trailers,
         similar=similar,
     )
+
+
+async def _build_show_detail(
+    db: AsyncSession,
+    tmdb: TMDBClient,
+    show: Show,
+    viewer: User | None,
+) -> ShowDetailOut:
+    base = ShowDetailOut.model_validate(show)
+    cast, crew, trailers, similar = await _fetch_title_extras(
+        db, tmdb, "tv", show.tmdb_id, viewer
+    )
+    return base.model_copy(
+        update={
+            "cast": cast,
+            "crew": crew,
+            "trailers": trailers,
+            "similar": similar,
+        }
+    )
+
+
+@router.get("/movies/{movie_id}", response_model=MovieDetailOut)
+async def get_movie(
+    movie_id: int,
+    db: AsyncSession = Depends(get_db),
+    tmdb: TMDBClient = Depends(get_tmdb_client),
+    viewer: User | None = Depends(get_optional_user),
+) -> MovieDetailOut:
+    res = await db.execute(select(Movie).where(Movie.id == movie_id))
+    movie = res.scalar_one_or_none()
+    if movie is None:
+        raise HTTPException(status_code=404, detail="Movie not found")
+    return await _build_movie_detail(db, tmdb, movie, viewer)
+
+
+@router.get("/tmdb/movies/{tmdb_id}", response_model=MovieDetailOut)
+async def get_movie_by_tmdb(
+    tmdb_id: int,
+    db: AsyncSession = Depends(get_db),
+    tmdb: TMDBClient = Depends(get_tmdb_client),
+    viewer: User | None = Depends(get_optional_user),
+) -> MovieDetailOut:
+    """Return movie details from DB, importing from TMDB on the fly if missing."""
+    try:
+        movie = await get_or_import_movie(db, tmdb_id, tmdb_client=tmdb)
+    except TMDBNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except TMDBError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return await _build_movie_detail(db, tmdb, movie, viewer)
 
 
 @router.get("/shows/{show_id}", response_model=ShowDetailOut)
@@ -1011,18 +1057,24 @@ async def get_show(
     show = res.scalar_one_or_none()
     if show is None:
         raise HTTPException(status_code=404, detail="Show not found")
-    base = ShowDetailOut.model_validate(show)
-    cast, crew, trailers, similar = await _fetch_title_extras(
-        db, tmdb, "tv", show.tmdb_id, viewer
-    )
-    return base.model_copy(
-        update={
-            "cast": cast,
-            "crew": crew,
-            "trailers": trailers,
-            "similar": similar,
-        }
-    )
+    return await _build_show_detail(db, tmdb, show, viewer)
+
+
+@router.get("/tmdb/shows/{tmdb_id}", response_model=ShowDetailOut)
+async def get_show_by_tmdb(
+    tmdb_id: int,
+    db: AsyncSession = Depends(get_db),
+    tmdb: TMDBClient = Depends(get_tmdb_client),
+    viewer: User | None = Depends(get_optional_user),
+) -> ShowDetailOut:
+    """Return show details from DB, importing from TMDB on the fly if missing."""
+    try:
+        show = await get_or_import_show(db, tmdb_id, tmdb_client=tmdb)
+    except TMDBNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except TMDBError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return await _build_show_detail(db, tmdb, show, viewer)
 
 
 async def _fetch_tmdb_suitability_raw(

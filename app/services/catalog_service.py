@@ -4,6 +4,7 @@ from datetime import date
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -58,7 +59,16 @@ async def get_or_import_movie(
 
     client = tmdb_client or TMDBClient()
     data = await client.get_movie(tmdb_id)
-    return await upsert_movie_from_tmdb_data(db, data, existing=existing)
+    try:
+        return await upsert_movie_from_tmdb_data(db, data, existing=existing)
+    except IntegrityError:
+        await db.rollback()
+        retry = (
+            await db.execute(select(Movie).where(Movie.tmdb_id == tmdb_id))
+        ).scalar_one_or_none()
+        if retry is not None:
+            return retry
+        raise
 
 
 async def upsert_movie_from_tmdb_data(
@@ -131,7 +141,20 @@ async def get_or_import_show(
         else []
     )
 
-    return await upsert_show_from_tmdb_data(db, data, seasons_payload, existing=existing)
+    try:
+        return await upsert_show_from_tmdb_data(db, data, seasons_payload, existing=existing)
+    except IntegrityError:
+        await db.rollback()
+        retry = (
+            await db.execute(
+                select(Show)
+                .options(selectinload(Show.seasons).selectinload(Season.episodes))
+                .where(Show.tmdb_id == tmdb_id)
+            )
+        ).scalar_one_or_none()
+        if retry is not None:
+            return retry
+        raise
 
 
 async def upsert_show_from_tmdb_data(
