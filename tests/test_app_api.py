@@ -750,3 +750,33 @@ async def test_personal_calendar_and_ics_feed(client: AsyncClient, db_session) -
     assert "CatchUp Series S01E01" in feed_resp.text
     assert "The Shawshank Redemption (Movie Release)" in feed_resp.text
     assert "Game of Thrones S01E03" not in feed_resp.text
+
+
+async def test_rich_title_details_cast_trailers_and_similar(client: AsyncClient) -> None:
+    token, _ = await _register_and_login(client)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    movie = (await client.post("/api/v1/catalog/movies/278/import", headers=headers)).json()
+    show = (await client.post("/api/v1/catalog/shows/1399/import", headers=headers)).json()
+    # Import Evil Dead II so it resolves local_id in similar titles
+    ed2 = (await client.post("/api/v1/catalog/movies/766/import", headers=headers)).json()
+
+    m_detail = await client.get(f"/api/v1/catalog/movies/{movie['id']}", headers=headers)
+    assert m_detail.status_code == 200
+    m_data = m_detail.json()
+    assert [c["name"] for c in m_data["cast"]] == ["Tim Robbins", "Morgan Freeman"]
+    assert m_data["crew"][0]["name"] == "Frank Darabont"
+    assert m_data["crew"][0]["job"] == "Director"
+    assert m_data["trailers"][0]["url"] == "https://www.youtube.com/watch?v=PLl99DlL6b4"
+    assert m_data["similar"][0]["tmdb_id"] == 766
+    assert m_data["similar"][0]["local_id"] == ed2["id"]
+
+    s_detail = await client.get(f"/api/v1/catalog/shows/{show['id']}", headers=headers)
+    assert s_detail.status_code == 200
+    s_data = s_detail.json()
+    assert s_data["cast"][0]["name"] == "Emilia Clarke"
+    assert s_data["cast"][0]["character"] == "Daenerys Targaryen"
+    assert s_data["crew"][0]["name"] == "David Benioff"
+    assert s_data["crew"][0]["job"] == "Creator"
+    assert s_data["trailers"][0]["url"] == "https://www.youtube.com/watch?v=rlR4PJn8b8I"
+    assert s_data["similar"][0]["tmdb_id"] == 1400

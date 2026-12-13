@@ -12,11 +12,15 @@ from app.database import get_db
 from app.deps import get_current_user, get_optional_user, get_tmdb_client
 from app.models import Movie, Season, Show, User, WatchlistItem
 from app.schemas import (
+    CastMemberOut,
     CatalogGenresOut,
+    CrewMemberOut,
+    MovieDetailOut,
     MovieOut,
     PaginatedOut,
     SearchResultItem,
     ShowDetailOut,
+    TrailerVideoOut,
     WatchProviderItemOut,
     WatchProvidersOut,
     build_paginated,
@@ -693,17 +697,238 @@ async def import_show(
     return ShowDetailOut.model_validate(show)
 
 
-@router.get("/movies/{movie_id}", response_model=MovieOut)
-async def get_movie(movie_id: int, db: AsyncSession = Depends(get_db)) -> MovieOut:
+def _parse_cast(raw: dict[str, Any], limit: int = 16) -> list[CastMemberOut]:
+    agg = (raw.get("aggregate_credits") or {}).get("cast")
+    std = (raw.get("credits") or {}).get("cast")
+    rows = agg if isinstance(agg, list) and agg else std
+    if not isinstance(rows, list):
+        return []
+    out: list[CastMemberOut] = []
+    seen: set[int] = set()
+    for item in rows:
+        if not isinstance(item, dict) or item.get("id") is None:
+            continue
+        pid = int(item["id"])
+        if pid in seen:
+            continue
+        seen.add(pid)
+        char = str(item.get("character") or "").strip()
+        if not char and isinstance(item.get("roles"), list):
+            char = ", ".join(
+                str(r.get("character")).strip()
+                for r in item["roles"]
+                if isinstance(r, dict) and r.get("character")
+            )
+        out.append(
+            CastMemberOut(
+                id=pid,
+                name=str(item.get("name") or ""),
+                character=char,
+                profile_path=str(item.get("profile_path") or ""),
+            )
+        )
+        if len(out) >= limit:
+            break
+    return out
+
+
+_KEY_CREW_JOBS = {
+    "Director",
+    "Creator",
+    "Executive Producer",
+    "Writer",
+    "Screenplay",
+    "Story",
+    "Showrunner",
+}
+
+
+def _parse_crew(raw: dict[str, Any], limit: int = 10) -> list[CrewMemberOut]:
+    out: list[CrewMemberOut] = []
+    seen: set[tuple[int, str]] = set()
+
+    created_by = raw.get("created_by")
+    if isinstance(created_by, list):
+        for c in created_by:
+            if not isinstance(c, dict) or c.get("id") is None:
+                continue
+            pid = int(c["id"])
+            key = (pid, "Creator")
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(
+                CrewMemberOut(
+                    id=pid,
+                    name=str(c.get("name") or ""),
+                    job="Creator",
+                    department="Writing",
+                    profile_path=str(c.get("profile_path") or ""),
+                )
+            )
+
+    rows = (raw.get("credits") or {}).get("crew")
+    if not isinstance(rows, list) or not rows:
+        rows = (raw.get("aggregate_credits") or {}).get("crew")
+    if isinstance(rows, list):
+        prioritized: list[tuple[int, CrewMemberOut]] = []
+        for idx, item in enumerate(rows):
+            if not isinstance(item, dict) or item.get("id") is None:
+                continue
+            pid = int(item["id"])
+            job = str(item.get("job") or "").strip()
+            if not job and isinstance(item.get("jobs"), list):
+                job_names = [
+                    str(j.get("job")).strip()
+                    for j in item["jobs"]
+                    if isinstance(j, dict) and j.get("job")
+                ]
+                job = job_names[0] if job_names else ""
+            if not job:
+                continue
+            key = (pid, job)
+            if key in seen:
+                continue
+            seen.add(key)
+            priority = 0 if job in _KEY_CREW_JOBS else 1
+            prioritized.append(
+                (
+                    priority * 10000 + idx,
+                    CrewMemberOut(
+                        id=pid,
+                        name=str(item.get("name") or ""),
+                        job=job,
+                        department=str(item.get("department") or ""),
+                        profile_path=str(item.get("profile_path") or ""),
+                    ),
+                )
+            )
+        prioritized.sort(key=lambda pair: pair[0])
+        for _, member in prioritized:
+            out.append(member)
+            if len(out) >= limit:
+                break
+
+    return out[:limit]
+
+
+def _parse_trailers(raw: dict[str, Any], limit: int = 6) -> list[TrailerVideoOut]:
+    rows = (raw.get("videos") or {}).get("results")
+    if not isinstance(rows, list):
+        return []
+    ranked: list[tuple[tuple[int, int, int], TrailerVideoOut]] = []
+    seen_keys: set[str] = set()
+    for idx, item in enumerate(rows):
+        if not isinstance(item, dict):
+            continue
+        site = str(item.get("site") or "").strip()
+        key = str(item.get("key") or "").strip()
+        if not key or key in seen_keys:
+            continue
+        site_low = site.lower()
+        if site_low == "youtube":
+            url = f"https://www.youtube.com/watch?v={key}"
+        elif site_low == "vimeo":
+            url = f"https://vimeo.com/{key}"
+        else:
+            continue
+        seen_keys.add(key)
+        vtype = str(item.get("type") or "").strip()
+        official = bool(item.get("official"))
+        type_rank = 0 if vtype.lower() == "trailer" else (1 if vtype.lower() == "teaser" else 2)
+        ranked.append(
+            (
+                (0 if official else 1, type_rank, idx),
+                TrailerVideoOut(
+                    id=str(item.get("id") or key),
+                    name=str(item.get("name") or "Trailer"),
+                    site=site,
+                    key=key,
+                    type=vtype,
+                    official=official,
+                    url=url,
+                ),
+            )
+        )
+    ranked.sort(key=lambda pair: pair[0])
+    return [item for _, item in ranked[:limit]]
+
+
+async def _fetch_title_extras(
+    db: AsyncSession,
+    tmdb: TMDBClient,
+    media_type: str,
+    tmdb_id: int,
+    viewer: User | None,
+) -> tuple[
+    list[CastMemberOut],
+    list[CrewMemberOut],
+    list[TrailerVideoOut],
+    list[SearchResultItem],
+]:
+    if not tmdb.is_configured or not tmdb_id:
+        return [], [], [], []
+    try:
+        raw = await tmdb.get_title_extras(media_type, tmdb_id)
+    except (TMDBNotConfiguredError, TMDBError):
+        return [], [], [], []
+
+    cast = _parse_cast(raw)
+    crew = _parse_crew(raw)
+    trailers = _parse_trailers(raw)
+
+    rec_rows = (raw.get("recommendations") or {}).get("results") or []
+    sim_rows = (raw.get("similar") or {}).get("results") or []
+    combined_raw: list[dict[str, Any]] = []
+    seen_ids: set[int] = {tmdb_id}
+    for row in [*rec_rows, *sim_rows]:
+        if not isinstance(row, dict) or row.get("id") is None:
+            continue
+        rid = int(row["id"])
+        if rid in seen_ids:
+            continue
+        seen_ids.add(rid)
+        combined_raw.append(row)
+        if len(combined_raw) >= 12:
+            break
+
+    similar = await _map_tmdb_results(
+        db, combined_raw, forced_media_type=media_type, viewer=viewer
+    )
+    return cast, crew, trailers, similar
+
+
+@router.get("/movies/{movie_id}", response_model=MovieDetailOut)
+async def get_movie(
+    movie_id: int,
+    db: AsyncSession = Depends(get_db),
+    tmdb: TMDBClient = Depends(get_tmdb_client),
+    viewer: User | None = Depends(get_optional_user),
+) -> MovieDetailOut:
     res = await db.execute(select(Movie).where(Movie.id == movie_id))
     movie = res.scalar_one_or_none()
     if movie is None:
         raise HTTPException(status_code=404, detail="Movie not found")
-    return MovieOut.model_validate(movie)
+    base = MovieOut.model_validate(movie)
+    cast, crew, trailers, similar = await _fetch_title_extras(
+        db, tmdb, "movie", movie.tmdb_id, viewer
+    )
+    return MovieDetailOut(
+        **base.model_dump(),
+        cast=cast,
+        crew=crew,
+        trailers=trailers,
+        similar=similar,
+    )
 
 
 @router.get("/shows/{show_id}", response_model=ShowDetailOut)
-async def get_show(show_id: int, db: AsyncSession = Depends(get_db)) -> ShowDetailOut:
+async def get_show(
+    show_id: int,
+    db: AsyncSession = Depends(get_db),
+    tmdb: TMDBClient = Depends(get_tmdb_client),
+    viewer: User | None = Depends(get_optional_user),
+) -> ShowDetailOut:
     res = await db.execute(
         select(Show)
         .options(selectinload(Show.seasons).selectinload(Season.episodes))
@@ -712,7 +937,18 @@ async def get_show(show_id: int, db: AsyncSession = Depends(get_db)) -> ShowDeta
     show = res.scalar_one_or_none()
     if show is None:
         raise HTTPException(status_code=404, detail="Show not found")
-    return ShowDetailOut.model_validate(show)
+    base = ShowDetailOut.model_validate(show)
+    cast, crew, trailers, similar = await _fetch_title_extras(
+        db, tmdb, "tv", show.tmdb_id, viewer
+    )
+    return base.model_copy(
+        update={
+            "cast": cast,
+            "crew": crew,
+            "trailers": trailers,
+            "similar": similar,
+        }
+    )
 
 
 def _parse_provider_bucket(rows: Any) -> list[WatchProviderItemOut]:

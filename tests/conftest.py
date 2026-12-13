@@ -476,6 +476,106 @@ class MockTMDBClient(TMDBClient):
             }
         return {"id": tmdb_id, "results": {}}
 
+    async def get_title_extras(self, media_type: str, tmdb_id: int) -> dict[str, Any]:
+        if media_type == "movie" and tmdb_id == 278:
+            return {
+                "credits": {
+                    "cast": [
+                        {
+                            "id": 504,
+                            "name": "Tim Robbins",
+                            "character": "Andy Dufresne",
+                            "profile_path": "/robbins.jpg",
+                        },
+                        {
+                            "id": 192,
+                            "name": "Morgan Freeman",
+                            "character": "Red",
+                            "profile_path": "/freeman.jpg",
+                        },
+                    ],
+                    "crew": [
+                        {
+                            "id": 4027,
+                            "name": "Frank Darabont",
+                            "job": "Director",
+                            "department": "Directing",
+                            "profile_path": "",
+                        }
+                    ],
+                },
+                "videos": {
+                    "results": [
+                        {
+                            "id": "vid1",
+                            "name": "Official Trailer",
+                            "site": "YouTube",
+                            "key": "PLl99DlL6b4",
+                            "type": "Trailer",
+                            "official": True,
+                        }
+                    ]
+                },
+                "recommendations": {
+                    "results": [
+                        {
+                            "id": 766,
+                            "title": "Evil Dead II",
+                            "release_date": "1987-03-13",
+                            "overview": "Cult horror.",
+                            "poster_path": "/ed2.jpg",
+                        }
+                    ]
+                },
+                "similar": {"results": []},
+            }
+        if media_type == "tv" and tmdb_id == 1399:
+            return {
+                "created_by": [
+                    {
+                        "id": 9813,
+                        "name": "David Benioff",
+                        "profile_path": "",
+                    }
+                ],
+                "aggregate_credits": {
+                    "cast": [
+                        {
+                            "id": 1223786,
+                            "name": "Emilia Clarke",
+                            "roles": [{"character": "Daenerys Targaryen"}],
+                            "profile_path": "/clarke.jpg",
+                        }
+                    ],
+                    "crew": [],
+                },
+                "videos": {
+                    "results": [
+                        {
+                            "id": "tvvid1",
+                            "name": "Series Trailer",
+                            "site": "YouTube",
+                            "key": "rlR4PJn8b8I",
+                            "type": "Trailer",
+                            "official": True,
+                        }
+                    ]
+                },
+                "recommendations": {
+                    "results": [
+                        {
+                            "id": 1400,
+                            "name": "CatchUp Series",
+                            "first_air_date": "2020-01-01",
+                            "overview": "Multi-season series.",
+                            "poster_path": "/catchup.jpg",
+                        }
+                    ]
+                },
+                "similar": {"results": []},
+            }
+        return {}
+
 
 @pytest_asyncio.fixture
 async def db_session() -> AsyncGenerator[AsyncSession, None]:

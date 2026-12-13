@@ -254,3 +254,16 @@ class TMDBClient:
         return await self._get(
             f"/{media_type}/{tmdb_id}/watch/providers", cache_ttl=300.0
         )
+
+    async def get_title_extras(self, media_type: str, tmdb_id: int) -> dict[str, Any]:
+        """Fetch credits, trailers/videos, recommendations, and similar titles (cached 30 min)."""
+        append = (
+            "aggregate_credits,credits,videos,recommendations,similar"
+            if media_type == "tv"
+            else "credits,videos,recommendations,similar"
+        )
+        return await self._get(
+            f"/{media_type}/{tmdb_id}",
+            {"append_to_response": append},
+            cache_ttl=1800.0,
+        )

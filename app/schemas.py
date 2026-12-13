@@ -212,8 +212,44 @@ class ShowOut(BaseModel):
     last_synced_at: datetime
 
 
+class CastMemberOut(BaseModel):
+    id: int
+    name: str
+    character: str = ""
+    profile_path: str = ""
+
+
+class CrewMemberOut(BaseModel):
+    id: int
+    name: str
+    job: str = ""
+    department: str = ""
+    profile_path: str = ""
+
+
+class TrailerVideoOut(BaseModel):
+    id: str
+    name: str
+    site: str
+    key: str
+    type: str = ""
+    official: bool = False
+    url: str
+
+
+class MovieDetailOut(MovieOut):
+    cast: list[CastMemberOut] = []
+    crew: list[CrewMemberOut] = []
+    trailers: list[TrailerVideoOut] = []
+    similar: list["SearchResultItem"] = []
+
+
 class ShowDetailOut(ShowOut):
     seasons: list[SeasonOut] = []
+    cast: list[CastMemberOut] = []
+    crew: list[CrewMemberOut] = []
+    trailers: list[TrailerVideoOut] = []
+    similar: list["SearchResultItem"] = []
 
 
 class ShowProgressOut(BaseModel):
