@@ -73,11 +73,19 @@ def ensure_utc(dt: datetime | None) -> datetime | None:
 
 
 def create_access_token(user_id: int, expires_delta: timedelta | None = None) -> str:
-    expire = utcnow() + (
-        expires_delta or timedelta(minutes=settings.access_token_expire_minutes)
+    active_settings = get_settings()
+    payload: dict[str, object] = {"sub": str(user_id), "type": "app_access"}
+    if expires_delta is not None:
+        payload["exp"] = utcnow() + expires_delta
+    elif active_settings.access_token_expire_minutes > 0:
+        payload["exp"] = utcnow() + timedelta(
+            minutes=active_settings.access_token_expire_minutes
+        )
+    return jwt.encode(
+        payload,
+        active_settings.secret_key,
+        algorithm=active_settings.algorithm,
     )
-    payload = {"sub": str(user_id), "exp": expire, "type": "app_access"}
-    return jwt.encode(payload, settings.secret_key, algorithm=settings.algorithm)
 
 
 def decode_access_token(token: str) -> int | None:

@@ -21,7 +21,7 @@ class Settings(BaseSettings):
     tmdb_base_url: str = "https://api.themoviedb.org/3"
     secret_key: str = "dev-secret-key-change-in-production"
     algorithm: str = "HS256"
-    access_token_expire_minutes: int = 60 * 24 * 7  # 7 days
+    access_token_expire_minutes: int = 0  # 0 = indefinite session (no JWT exp claim)
     oauth_token_expire_seconds: int = 60 * 60 * 24 * 90  # ~3 months
     cors_origins: str = "http://localhost:3000"
     app_base_url: str = "http://localhost:8000"

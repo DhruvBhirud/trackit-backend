@@ -543,3 +543,32 @@ async def test_user_custom_tmdb_api_key_and_fallback(
     assert clear_resp.status_code == 200
     assert clear_resp.json()["has_custom_tmdb_api_key"] is False
     assert clear_resp.json()["tmdb_api_key_masked"] is None
+
+
+async def test_access_token_is_indefinite_by_default(client: AsyncClient, monkeypatch) -> None:
+    from jose import jwt as jose_jwt
+
+    from app.config import Settings, get_settings
+
+    assert Settings(_env_file=None).access_token_expire_minutes == 0
+
+    monkeypatch.setenv("ACCESS_TOKEN_EXPIRE_MINUTES", "0")
+    get_settings.cache_clear()
+    try:
+        reg = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "username": "forever_user",
+                "email": "forever@example.com",
+                "password": "password123",
+            },
+        )
+        assert reg.status_code == 201
+        token = reg.json()["access_token"]
+        s = get_settings()
+        claims = jose_jwt.decode(token, s.secret_key, algorithms=[s.algorithm])
+        assert "exp" not in claims
+        assert claims["type"] == "app_access"
+    finally:
+        monkeypatch.undo()
+        get_settings.cache_clear()
