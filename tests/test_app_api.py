@@ -1074,3 +1074,60 @@ async def test_on_demand_suitability_and_parent_safe_discover(
         monkeypatch.delenv("DTDD_API_KEY", raising=False)
         get_settings.cache_clear()
         suitability_service.clear_dtdd_caches()
+
+
+async def test_rich_stats_breakdown_and_year_in_review(client: AsyncClient) -> None:
+    token, _ = await _register_and_login(client)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    m1 = (await client.post("/api/v1/catalog/movies/278/import", headers=headers)).json()
+    m2 = (await client.post("/api/v1/catalog/movies/766/import", headers=headers)).json()
+    show = (await client.post("/api/v1/catalog/shows/1399/import", headers=headers)).json()
+    s1 = [s for s in show["seasons"] if s["tmdb_season_number"] == 1][0]
+
+    # Log consecutive days in 2025 + one play in 2024
+    await client.post(
+        f"/api/v1/tracking/movies/{m1['id']}/watch",
+        headers=headers,
+        json={"watched_at": "2025-07-10T20:00:00Z"},
+    )
+    await client.post(
+        f"/api/v1/tracking/episodes/{s1['episodes'][0]['id']}/watch",
+        headers=headers,
+        json={"watched_at": "2025-07-11T20:00:00Z"},
+    )
+    await client.post(
+        f"/api/v1/tracking/episodes/{s1['episodes'][1]['id']}/watch",
+        headers=headers,
+        json={"watched_at": "2025-07-12T20:00:00Z"},
+    )
+    await client.post(
+        f"/api/v1/tracking/movies/{m2['id']}/watch",
+        headers=headers,
+        json={"watched_at": "2024-03-05T19:00:00Z"},
+    )
+
+    stats_res = await client.get("/api/v1/stats/me", headers=headers)
+    assert stats_res.status_code == 200
+    stats = stats_res.json()
+    assert stats["movies_watched"] == 2
+    assert stats["episodes_watched"] == 2
+    assert 2025 in stats["available_years"]
+    assert 2024 in stats["available_years"]
+    assert len(stats["monthly_watch_time"]) == 12
+    assert {d["name"] for d in stats["release_decades"]} >= {"1980s", "1990s", "2010s"}
+
+    y2025_res = await client.get("/api/v1/stats/me/year/2025", headers=headers)
+    assert y2025_res.status_code == 200
+    y2025 = y2025_res.json()
+    assert y2025["year"] == 2025
+    assert y2025["movies_watched"] == 1
+    assert y2025["episodes_watched"] == 2
+    assert y2025["unique_shows_watched"] == 1
+    assert y2025["active_days"] == 3
+    assert y2025["longest_streak_days"] == 3
+    assert len(y2025["monthly_watch_time"]) == 12
+    assert y2025["top_month"]["month"] == "2025-07"
+    assert y2025["top_movies"][0]["title"] == "The Shawshank Redemption"
+    assert y2025["top_shows"][0]["title"] == "Game of Thrones"
+    assert y2025["top_shows"][0]["plays"] == 2

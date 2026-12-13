@@ -498,6 +498,29 @@ class CatalogGenresOut(BaseModel):
     tv: list[GenreOut]
 
 
+class MonthlyWatchStatOut(BaseModel):
+    month: str  # "YYYY-MM"
+    label: str
+    watch_minutes: int = 0
+    movies_count: int = 0
+    episodes_count: int = 0
+
+
+class NamedStatBucketOut(BaseModel):
+    name: str
+    count: int = 0
+    watch_minutes: int = 0
+
+
+class YearInReviewTopItemOut(BaseModel):
+    item_type: str  # "movie" | "show"
+    title: str
+    poster_path: str = ""
+    plays: int = 0
+    watch_minutes: int = 0
+    local_id: int
+
+
 class UserStatsOut(BaseModel):
     movies_watched: int
     episodes_watched: int
@@ -506,6 +529,27 @@ class UserStatsOut(BaseModel):
     total_watch_minutes: int
     ratings_count: int
     watchlist_count: int
+    available_years: list[int] = []
+    monthly_watch_time: list[MonthlyWatchStatOut] = []
+    top_genres: list[NamedStatBucketOut] = []
+    release_decades: list[NamedStatBucketOut] = []
+
+
+class YearlyStatsOut(BaseModel):
+    year: int
+    available_years: list[int] = []
+    total_watch_minutes: int = 0
+    movies_watched: int = 0
+    episodes_watched: int = 0
+    unique_shows_watched: int = 0
+    active_days: int = 0
+    longest_streak_days: int = 0
+    top_month: MonthlyWatchStatOut | None = None
+    monthly_watch_time: list[MonthlyWatchStatOut] = []
+    top_genres: list[NamedStatBucketOut] = []
+    release_decades: list[NamedStatBucketOut] = []
+    top_movies: list[YearInReviewTopItemOut] = []
+    top_shows: list[YearInReviewTopItemOut] = []
 
 
 class WatchProviderItemOut(BaseModel):
