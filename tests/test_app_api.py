@@ -856,3 +856,103 @@ async def test_watch_history_timeline_backdate_edit_and_delete(client: AsyncClie
     ).json()
     assert prog_after["episodes_watched"] == 1
     assert prog_after["episode_plays"][str(ep1_id)] == 1
+
+
+async def test_custom_lists_crud_reorder_and_privacy(client: AsyncClient) -> None:
+    token1, user1 = await _register_and_login(client)
+    headers1 = {"Authorization": f"Bearer {token1}"}
+
+    reg2 = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "username": "secondviewer",
+            "email": "second@example.com",
+            "password": "StrongPassword123!",
+        },
+    )
+    assert reg2.status_code == 201
+    headers2 = {"Authorization": f"Bearer {reg2.json()['access_token']}"}
+
+    movie = (await client.post("/api/v1/catalog/movies/278/import", headers=headers1)).json()
+    show = (await client.post("/api/v1/catalog/shows/1399/import", headers=headers1)).json()
+
+    # Create a public list and a private list
+    pub_resp = await client.post(
+        "/api/v1/lists",
+        headers=headers1,
+        json={"name": "Weekend Picks", "description": "Must-watch classics", "is_public": True},
+    )
+    assert pub_resp.status_code == 201
+    pub_list = pub_resp.json()
+
+    priv_resp = await client.post(
+        "/api/v1/lists",
+        headers=headers1,
+        json={"name": "Secret Drafts", "is_public": False},
+    )
+    assert priv_resp.status_code == 201
+    priv_list = priv_resp.json()
+
+    # Add movie & show to public list
+    add_m = await client.post(
+        f"/api/v1/lists/{pub_list['id']}/items",
+        headers=headers1,
+        json={"item_type": "movie", "item_id": movie["id"], "notes": "Top #1"},
+    )
+    assert add_m.status_code == 201
+    m_item_id = add_m.json()["id"]
+
+    add_s = await client.post(
+        f"/api/v1/lists/{pub_list['id']}/items",
+        headers=headers1,
+        json={"item_type": "show", "item_id": show["id"]},
+    )
+    assert add_s.status_code == 201
+    s_item_id = add_s.json()["id"]
+
+    # Membership lookup on GET /lists
+    mem = await client.get(
+        f"/api/v1/lists?item_type=movie&item_id={movie['id']}", headers=headers1
+    )
+    assert mem.status_code == 200
+    by_id = {lst["id"]: lst for lst in mem.json()}
+    assert by_id[pub_list["id"]]["contains_item"] is True
+    assert by_id[priv_list["id"]]["contains_item"] is False
+
+    # Reorder items (show first, movie second)
+    reordered = await client.put(
+        f"/api/v1/lists/{pub_list['id']}/reorder",
+        headers=headers1,
+        json={"item_ids": [s_item_id, m_item_id]},
+    )
+    assert reordered.status_code == 200
+    assert [it["id"] for it in reordered.json()["items"]] == [s_item_id, m_item_id]
+
+    # Public user profile exposes only public lists to another viewer
+    user_lists = await client.get(
+        f"/api/v1/lists/users/{user1['username']}", headers=headers2
+    )
+    assert user_lists.status_code == 200
+    assert [lst["id"] for lst in user_lists.json()] == [pub_list["id"]]
+
+    # Private list blocked to non-owner
+    blocked_priv = await client.get(f"/api/v1/lists/{priv_list['id']}", headers=headers2)
+    assert blocked_priv.status_code == 403
+
+    # Update privacy and delete item & list cleanly
+    patched = await client.patch(
+        f"/api/v1/lists/{pub_list['id']}",
+        headers=headers1,
+        json={"name": "Weekend Classics", "is_public": False},
+    )
+    assert patched.status_code == 200
+    assert patched.json()["name"] == "Weekend Classics"
+    assert patched.json()["is_public"] is False
+
+    del_item = await client.delete(
+        f"/api/v1/lists/{pub_list['id']}/items/{s_item_id}", headers=headers1
+    )
+    assert del_item.status_code == 204
+
+    del_list = await client.delete(f"/api/v1/lists/{priv_list['id']}", headers=headers1)
+    assert del_list.status_code == 204

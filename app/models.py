@@ -287,6 +287,56 @@ class WatchlistItem(Base):
     episode: Mapped["Episode | None"] = relationship()
 
 
+class CustomList(Base):
+    __tablename__ = "custom_lists"
+    __table_args__ = (
+        Index("ix_custom_lists_user_updated", "user_id", "updated_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(120))
+    description: Mapped[str] = mapped_column(Text, default="")
+    is_public: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    owner: Mapped["User"] = relationship()
+    items: Mapped[list["CustomListItem"]] = relationship(
+        back_populates="custom_list",
+        cascade="all, delete-orphan",
+        order_by="CustomListItem.position",
+    )
+
+
+class CustomListItem(Base):
+    __tablename__ = "custom_list_items"
+    __table_args__ = (
+        Index("ix_custom_list_items_list_pos", "list_id", "position"),
+        Index("ix_custom_list_items_type_movie", "list_id", "item_type", "movie_id"),
+        Index("ix_custom_list_items_type_show", "list_id", "item_type", "show_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    list_id: Mapped[int] = mapped_column(
+        ForeignKey("custom_lists.id", ondelete="CASCADE"), index=True
+    )
+    item_type: Mapped[str] = mapped_column(String(16), index=True)  # "movie" | "show"
+    movie_id: Mapped[int | None] = mapped_column(
+        ForeignKey("movies.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    show_id: Mapped[int | None] = mapped_column(
+        ForeignKey("shows.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    position: Mapped[int] = mapped_column(Integer, default=1)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    custom_list: Mapped["CustomList"] = relationship(back_populates="items")
+    movie: Mapped["Movie | None"] = relationship()
+    show: Mapped["Show | None"] = relationship()
+
+
 class Rating(Base):
     __tablename__ = "ratings"
     __table_args__ = (

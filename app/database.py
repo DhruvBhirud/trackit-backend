@@ -96,6 +96,49 @@ async def ensure_runtime_schema() -> None:
                     "ON user_show_progress (user_id, hidden, last_watched_at)"
                 )
             )
+            await conn.execute(
+                text(
+                    """
+                    CREATE TABLE IF NOT EXISTS custom_lists (
+                        id SERIAL PRIMARY KEY,
+                        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        name VARCHAR(120) NOT NULL,
+                        description TEXT NOT NULL DEFAULT '',
+                        is_public BOOLEAN NOT NULL DEFAULT TRUE,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_custom_lists_user_updated "
+                    "ON custom_lists (user_id, updated_at)"
+                )
+            )
+            await conn.execute(
+                text(
+                    """
+                    CREATE TABLE IF NOT EXISTS custom_list_items (
+                        id SERIAL PRIMARY KEY,
+                        list_id INTEGER NOT NULL REFERENCES custom_lists(id) ON DELETE CASCADE,
+                        item_type VARCHAR(16) NOT NULL,
+                        movie_id INTEGER NULL REFERENCES movies(id) ON DELETE CASCADE,
+                        show_id INTEGER NULL REFERENCES shows(id) ON DELETE CASCADE,
+                        position INTEGER NOT NULL DEFAULT 1,
+                        notes TEXT NULL,
+                        added_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_custom_list_items_list_pos "
+                    "ON custom_list_items (list_id, position)"
+                )
+            )
         _schema_ensured = True
 
 

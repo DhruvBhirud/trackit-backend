@@ -351,6 +351,75 @@ class WatchHistoryItemOut(BaseModel):
     episode: EpisodeOut | None = None
 
 
+class CustomListCreateIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=1000)
+    is_public: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("List name cannot be blank")
+        return cleaned
+
+
+class CustomListUpdateIn(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=1000)
+    is_public: bool | None = None
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("List name cannot be blank")
+        return cleaned
+
+
+class CustomListItemAddIn(BaseModel):
+    item_type: str = Field(pattern=r"^(movie|show)$")
+    item_id: int
+    notes: str | None = Field(default=None, max_length=500)
+
+
+class CustomListReorderIn(BaseModel):
+    item_ids: list[int] = Field(min_length=1)
+
+
+class CustomListItemOut(BaseModel):
+    id: int
+    list_id: int
+    item_type: str
+    position: int
+    notes: str | None = None
+    added_at: datetime
+    movie: MovieOut | None = None
+    show: ShowOut | None = None
+
+
+class CustomListSummaryOut(BaseModel):
+    id: int
+    user_id: int
+    owner_username: str
+    name: str
+    description: str
+    is_public: bool
+    items_count: int
+    created_at: datetime
+    updated_at: datetime
+    contains_item: bool = False
+    preview_posters: list[str] = []
+
+
+class CustomListDetailOut(CustomListSummaryOut):
+    items: list[CustomListItemOut] = []
+
+
 class WatchlistAddIn(BaseModel):
     item_type: str = Field(pattern=r"^(movie|show|season|episode)$")
     item_id: int
