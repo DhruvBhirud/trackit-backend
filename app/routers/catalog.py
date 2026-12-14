@@ -3,7 +3,7 @@ from collections.abc import Awaitable, Callable
 from datetime import date
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -329,8 +329,10 @@ async def _smart_discover_raw(
 
 @router.get("/genres", response_model=CatalogGenresOut)
 async def list_catalog_genres(
+    response: Response,
     tmdb: TMDBClient = Depends(get_tmdb_client),
 ) -> CatalogGenresOut:
+    response.headers["Cache-Control"] = "public, max-age=3600, stale-while-revalidate=86400"
     movie_genres, tv_genres = await get_genre_catalog(tmdb)
     return CatalogGenresOut(movie=movie_genres, tv=tv_genres)
 
@@ -608,6 +610,7 @@ async def _discover_local_fallback(
 
 @router.get("/discover", response_model=PaginatedOut[SearchResultItem])
 async def discover_catalog(
+    response: Response,
     media_type: str = Query(default="all", pattern=r"^(all|movie|tv)$"),
     category: str = Query(
         default="trending", pattern=r"^(trending|popular|top_rated|upcoming)$"
@@ -631,6 +634,8 @@ async def discover_catalog(
     tmdb: TMDBClient = Depends(get_tmdb_client),
     viewer: User | None = Depends(get_optional_user),
 ) -> PaginatedOut[SearchResultItem]:
+    if viewer is None and not my_subscriptions:
+        response.headers["Cache-Control"] = "public, max-age=60, stale-while-revalidate=300"
     sub_ids: list[int] | None = None
     sub_region: str | None = None
     if my_subscriptions and viewer is not None:
@@ -1250,10 +1255,12 @@ _DEFAULT_PROVIDERS: list[tuple[int, str, str, int]] = [
 
 @router.get("/providers", response_model=list[WatchProviderItemOut])
 async def list_watch_provider_catalog(
+    response: Response,
     region: str = Query(default="US", min_length=2, max_length=2, pattern=r"^[A-Za-z]{2}$"),
     tmdb: TMDBClient = Depends(get_tmdb_client),
 ) -> list[WatchProviderItemOut]:
     """List streaming providers available for a region (with curated popular fallback)."""
+    response.headers["Cache-Control"] = "public, max-age=3600, stale-while-revalidate=86400"
     region_code = region.strip().upper() or "US"
     by_id: dict[int, WatchProviderItemOut] = {}
 

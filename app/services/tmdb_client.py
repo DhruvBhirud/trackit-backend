@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import time
 from collections import OrderedDict
@@ -21,6 +22,10 @@ _response_cache: OrderedDict[
     tuple[str, str, str, tuple[tuple[str, Any], ...]],
     tuple[float, dict[str, Any]],
 ] = OrderedDict()
+_inflight_requests: dict[
+    tuple[str, str, str, tuple[tuple[str, Any], ...]],
+    asyncio.Task[dict[str, Any]],
+] = {}
 
 
 def _is_usable_key(key: str | None) -> bool:
@@ -58,6 +63,9 @@ def _get_http_client(base_url: str) -> httpx.AsyncClient:
 
 
 async def close_tmdb_clients() -> None:
+    for task in list(_inflight_requests.values()):
+        task.cancel()
+    _inflight_requests.clear()
     for client in list(_http_clients.values()):
         if not client.is_closed:
             await client.aclose()
@@ -101,6 +109,35 @@ class TMDBClient:
                     candidates.append(norm)
         return candidates
 
+    async def _fetch_tmdb(
+        self,
+        key: str,
+        path: str,
+        params_dict: dict[str, Any],
+        cache_key: tuple[str, str, str, tuple[tuple[str, Any], ...]] | None,
+        cache_ttl: float,
+    ) -> dict[str, Any]:
+        query, auth_headers = _build_auth(key, params_dict)
+        client = self._http_client or _get_http_client(self.base_url)
+        try:
+            resp = await client.get(path, params=query, headers=auth_headers)
+        except httpx.HTTPError as exc:
+            raise TMDBError(f"TMDB network error: {exc}") from exc
+
+        if resp.status_code == 404:
+            raise TMDBError(f"TMDB resource not found: {path}")
+        if resp.status_code >= 400:
+            raise TMDBError(f"TMDB error {resp.status_code}: {resp.text}")
+        data = resp.json()
+
+        if cache_key is not None and cache_ttl > 0:
+            _response_cache[cache_key] = (time.monotonic() + cache_ttl, data)
+            _response_cache.move_to_end(cache_key)
+            while len(_response_cache) > _MAX_CACHE_ENTRIES:
+                _response_cache.popitem(last=False)
+
+        return data
+
     async def _request_once(
         self,
         key: str,
@@ -122,26 +159,20 @@ class TMDBClient:
                     return payload
                 _response_cache.pop(cache_key, None)
 
-        query, auth_headers = _build_auth(key, params_dict)
-        client = self._http_client or _get_http_client(self.base_url)
-        try:
-            resp = await client.get(path, params=query, headers=auth_headers)
-        except httpx.HTTPError as exc:
-            raise TMDBError(f"TMDB network error: {exc}") from exc
+        if cache_key is not None and self._http_client is None:
+            inflight = _inflight_requests.get(cache_key)
+            if inflight is None:
+                inflight = asyncio.create_task(
+                    self._fetch_tmdb(key, path, params_dict, cache_key, cache_ttl)
+                )
+                _inflight_requests[cache_key] = inflight
+            try:
+                return await asyncio.shield(inflight)
+            finally:
+                if inflight.done() and _inflight_requests.get(cache_key) is inflight:
+                    _inflight_requests.pop(cache_key, None)
 
-        if resp.status_code == 404:
-            raise TMDBError(f"TMDB resource not found: {path}")
-        if resp.status_code >= 400:
-            raise TMDBError(f"TMDB error {resp.status_code}: {resp.text}")
-        data = resp.json()
-
-        if cache_key is not None and cache_ttl > 0:
-            _response_cache[cache_key] = (now + cache_ttl, data)
-            _response_cache.move_to_end(cache_key)
-            while len(_response_cache) > _MAX_CACHE_ENTRIES:
-                _response_cache.popitem(last=False)
-
-        return data
+        return await self._fetch_tmdb(key, path, params_dict, cache_key, cache_ttl)
 
     async def _get(
         self,

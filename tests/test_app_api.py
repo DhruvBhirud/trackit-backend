@@ -1230,3 +1230,46 @@ async def test_on_the_fly_tmdb_detail_checks_db_then_imports(
     # Missing TMDB ID returns 404
     missing_res = await client.get("/api/v1/catalog/tmdb/movies/9999999")
     assert missing_res.status_code == 404
+
+
+async def test_tmdb_client_singleflight_coalesces_concurrent_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    import httpx
+
+    from app.services import tmdb_client as tc
+
+    tc._response_cache.clear()
+    tc._inflight_requests.clear()
+    calls = 0
+
+    class _FakeResp:
+        status_code = 200
+        text = "{}"
+
+        def json(self):
+            return {"genres": [{"id": 28, "name": "Action"}]}
+
+    class _FakeClient:
+        is_closed = False
+
+        async def get(self, *_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.02)
+            return _FakeResp()
+
+    monkeypatch.setattr(tc, "_get_http_client", lambda _base: _FakeClient())
+    client = tc.TMDBClient(api_key="test-key", base_url="https://mock.singleflight")
+    r1, r2, r3 = await asyncio.gather(
+        client.get_genres("movie"),
+        client.get_genres("movie"),
+        client.get_genres("movie"),
+    )
+    assert calls == 1
+    assert r1 == r2 == r3
+    assert isinstance(httpx.Limits(), httpx.Limits)
+    tc._response_cache.clear()
+    tc._inflight_requests.clear()

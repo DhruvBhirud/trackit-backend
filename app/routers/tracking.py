@@ -410,8 +410,12 @@ async def get_my_movies(
         )
 
     total = int((await db.execute(count_stmt)).scalar_one() or 0)
+    offset = (page - 1) * limit
+    if total == 0 or offset >= total:
+        return build_paginated([], total=total, page=page, limit=limit)
+
     rows = (
-        await db.execute(grouped_stmt.offset((page - 1) * limit).limit(limit))
+        await db.execute(grouped_stmt.offset(offset).limit(limit))
     ).all()
     movie_ids = [r.movie_id for r in rows if r.movie_id is not None]
     if not movie_ids:
@@ -755,6 +759,10 @@ async def get_my_shows(
         )
 
     total = int((await db.execute(count_stmt)).scalar_one() or 0)
+    offset = (page - 1) * limit
+    if total == 0 or offset >= total:
+        return build_paginated([], total=total, page=page, limit=limit)
+
     rows = list(
         (
             await db.execute(
@@ -762,7 +770,7 @@ async def get_my_shows(
                     UserShowProgress.last_watched_at.desc().nulls_last(),
                     UserShowProgress.id.desc(),
                 )
-                .offset((page - 1) * limit)
+                .offset(offset)
                 .limit(limit)
             )
         )
@@ -796,11 +804,15 @@ async def list_watchlist(
         count_stmt = count_stmt.where(WatchlistItem.item_type == item_type)
 
     total = int((await db.execute(count_stmt)).scalar_one() or 0)
+    offset = (page - 1) * limit
+    if total == 0 or offset >= total:
+        return build_paginated([], total=total, page=page, limit=limit)
+
     rows = list(
         (
             await db.execute(
                 stmt.order_by(WatchlistItem.rank, WatchlistItem.listed_at.desc())
-                .offset((page - 1) * limit)
+                .offset(offset)
                 .limit(limit)
             )
         )
@@ -915,11 +927,15 @@ async def list_ratings(
         ).scalar_one()
         or 0
     )
+    offset = (page - 1) * limit
+    if total == 0 or offset >= total:
+        return build_paginated([], total=total, page=page, limit=limit)
+
     res = await db.execute(
         select(Rating)
         .where(Rating.user_id == user.id)
         .order_by(Rating.rated_at.desc())
-        .offset((page - 1) * limit)
+        .offset(offset)
         .limit(limit)
     )
     items = [
@@ -1138,11 +1154,15 @@ async def list_watch_history(
         )
 
     total = int((await db.execute(count_stmt)).scalar_one() or 0)
+    offset = (page - 1) * limit
+    if total == 0 or offset >= total:
+        return build_paginated([], total=total, page=page, limit=limit)
+
     rows = list(
         (
             await db.execute(
                 stmt.order_by(WatchHistory.watched_at.desc(), WatchHistory.id.desc())
-                .offset((page - 1) * limit)
+                .offset(offset)
                 .limit(limit)
             )
         )
