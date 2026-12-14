@@ -279,12 +279,15 @@ async def watch_show(
         .order_by(Episode.season_number.asc(), Episode.episode_number.asc())
     )
     aired_eps = list(ep_res.scalars().all())
-    unwatched_eps = await _filter_unwatched_episodes(db, user.id, aired_eps)
+    is_rewatch = bool(body and body.rewatch)
+    target_eps = (
+        aired_eps if is_rewatch else await _filter_unwatched_episodes(db, user.id, aired_eps)
+    )
     watched_at = body.watched_at if body else None
 
     svc = HistoryService(db, user.id)
-    if unwatched_eps:
-        await svc.add_episodes_bulk([(ep, watched_at) for ep in unwatched_eps])
+    if target_eps:
+        await svc.add_episodes_bulk([(ep, watched_at) for ep in target_eps])
 
     await db.execute(
         delete(WatchlistItem).where(
@@ -296,7 +299,7 @@ async def watch_show(
     progress = await svc.recompute_show_progress(show.id)
     await db.commit()
     return {
-        "added": len(unwatched_eps),
+        "added": len(target_eps),
         "show_id": show.id,
         "progress_percent": progress.progress_percent,
         "status": progress.status,

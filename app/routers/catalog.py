@@ -10,7 +10,7 @@ from sqlalchemy.orm import selectinload
 
 from app.database import get_db
 from app.deps import get_current_user, get_optional_user, get_tmdb_client
-from app.models import Movie, Season, Show, User, WatchlistItem
+from app.models import Movie, Season, Show, User, UserShowProgress, WatchHistory, WatchlistItem
 from app.schemas import (
     CastMemberOut,
     CatalogGenresOut,
@@ -79,13 +79,63 @@ async def _attach_watchlist_ids(
         r.show_id: r.id for r in wl_rows if r.item_type == "show" and r.show_id is not None
     }
 
-    for it in items:
-        if it.local_id:
-            it.watchlist_id = (
-                wl_movies.get(it.local_id)
-                if it.media_type == "movie"
-                else wl_shows.get(it.local_id)
+    movie_plays: dict[int, int] = {}
+    if movie_ids:
+        hist_rows = (
+            await db.execute(
+                select(WatchHistory.movie_id, func.count(WatchHistory.id).label("plays"))
+                .where(
+                    WatchHistory.user_id == viewer.id,
+                    WatchHistory.item_type == "movie",
+                    WatchHistory.movie_id.in_(movie_ids),
+                )
+                .group_by(WatchHistory.movie_id)
             )
+        ).all()
+        movie_plays = {
+            r.movie_id: int(r.plays or 0) for r in hist_rows if r.movie_id is not None
+        }
+
+    show_progress: dict[int, Any] = {}
+    if show_ids:
+        prog_rows = (
+            await db.execute(
+                select(
+                    UserShowProgress.show_id,
+                    UserShowProgress.episodes_watched,
+                    UserShowProgress.aired_episodes,
+                    UserShowProgress.progress_percent,
+                    UserShowProgress.status,
+                ).where(
+                    UserShowProgress.user_id == viewer.id,
+                    UserShowProgress.show_id.in_(show_ids),
+                )
+            )
+        ).all()
+        show_progress = {r.show_id: r for r in prog_rows}
+
+    for it in items:
+        if not it.local_id:
+            continue
+        if it.media_type == "movie":
+            it.watchlist_id = wl_movies.get(it.local_id)
+            plays = movie_plays.get(it.local_id, 0)
+            it.plays = plays
+            it.watched = plays > 0
+            if plays > 0:
+                it.progress_percent = 100.0
+                it.watch_status = "completed"
+        else:
+            it.watchlist_id = wl_shows.get(it.local_id)
+            prog = show_progress.get(it.local_id)
+            if prog is not None:
+                it.episodes_watched = int(prog.episodes_watched or 0)
+                it.aired_episodes = int(prog.aired_episodes or 0)
+                it.progress_percent = round(float(prog.progress_percent or 0.0), 1)
+                it.watch_status = prog.status
+                it.watched = (
+                    prog.status == "completed" or float(prog.progress_percent or 0.0) >= 100.0
+                )
     return items
 
 

@@ -370,6 +370,7 @@ class WatchMovieIn(BaseModel):
 
 class WatchShowIn(BaseModel):
     watched_at: datetime | None = None
+    rewatch: bool = False
 
 
 class HistoryEntryUpdateIn(BaseModel):
@@ -498,6 +499,12 @@ class SearchResultItem(BaseModel):
     poster_path: str = ""
     local_id: int | None = None
     watchlist_id: int | None = None
+    watched: bool = False
+    plays: int = 0
+    episodes_watched: int = 0
+    aired_episodes: int = 0
+    progress_percent: float = 0.0
+    watch_status: str | None = None
 
 
 class GenreOut(BaseModel):

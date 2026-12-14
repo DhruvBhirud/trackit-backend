@@ -1273,3 +1273,101 @@ async def test_tmdb_client_singleflight_coalesces_concurrent_requests(
     assert isinstance(httpx.Limits(), httpx.Limits)
     tc._response_cache.clear()
     tc._inflight_requests.clear()
+
+
+async def test_search_and_discover_include_watch_status_and_progress(
+    client: AsyncClient,
+) -> None:
+    token, _ = await _register_and_login(client)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    show_resp = await client.post("/api/v1/catalog/shows/1399/import", headers=headers)
+    assert show_resp.status_code == 200
+    show = show_resp.json()
+    season1 = [s for s in show["seasons"] if s["tmdb_season_number"] == 1][0]
+    ep1 = season1["episodes"][0]
+
+    # Watch 1 of 2 aired episodes -> 50% "watching" status in search & discover
+    w1 = await client.post(f"/api/v1/tracking/episodes/{ep1['id']}/watch", headers=headers)
+    assert w1.status_code == 200
+    assert w1.json()["progress_percent"] == 50.0
+
+    partial_search = await client.get(
+        "/api/v1/catalog/search?q=Game&media_type=tv&page=1&limit=10",
+        headers=headers,
+    )
+    assert partial_search.status_code == 200
+    got_partial = [x for x in partial_search.json()["items"] if x["tmdb_id"] == 1399]
+    assert len(got_partial) == 1
+    assert got_partial[0]["watched"] is False
+    assert got_partial[0]["episodes_watched"] == 1
+    assert got_partial[0]["aired_episodes"] == 2
+    assert got_partial[0]["progress_percent"] == 50.0
+    assert got_partial[0]["watch_status"] == "watching"
+
+    partial_discover = await client.get(
+        "/api/v1/catalog/discover?media_type=tv&category=trending",
+        headers=headers,
+    )
+    assert partial_discover.status_code == 200
+    got_disc = [x for x in partial_discover.json()["items"] if x["tmdb_id"] == 1399]
+    assert len(got_disc) == 1
+    assert got_disc[0]["progress_percent"] == 50.0
+    assert got_disc[0]["episodes_watched"] == 1
+    assert got_disc[0]["aired_episodes"] == 2
+
+    # Mark whole show watched -> 100% completed, then rewatch=true adds all aired episodes again
+    w_all = await client.post(f"/api/v1/tracking/shows/{show['id']}/watch", headers=headers)
+    assert w_all.status_code == 200
+    assert w_all.json()["progress_percent"] == 100.0
+
+    w_rewatch = await client.post(
+        f"/api/v1/tracking/shows/{show['id']}/watch",
+        headers=headers,
+        json={"rewatch": True},
+    )
+    assert w_rewatch.status_code == 200
+    assert w_rewatch.json()["added"] == 2
+    assert w_rewatch.json()["progress_percent"] == 100.0
+
+    completed_search = await client.get(
+        "/api/v1/catalog/search?q=Game&media_type=tv&page=1&limit=10",
+        headers=headers,
+    )
+    assert completed_search.status_code == 200
+    got_done = [x for x in completed_search.json()["items"] if x["tmdb_id"] == 1399]
+    assert got_done[0]["watched"] is True
+    assert got_done[0]["episodes_watched"] == 2
+    assert got_done[0]["aired_episodes"] == 2
+    assert got_done[0]["progress_percent"] == 100.0
+    assert got_done[0]["watch_status"] == "completed"
+
+    # Movie watch & rewatch play counts reflected in search + discover
+    movie_resp = await client.post("/api/v1/catalog/movies/278/import", headers=headers)
+    assert movie_resp.status_code == 200
+    movie = movie_resp.json()
+
+    await client.post(f"/api/v1/tracking/movies/{movie['id']}/watch", headers=headers)
+    await client.post(f"/api/v1/tracking/movies/{movie['id']}/watch", headers=headers)
+
+    movie_search = await client.get(
+        "/api/v1/catalog/search?q=Shawshank&media_type=movie&page=1&limit=10",
+        headers=headers,
+    )
+    assert movie_search.status_code == 200
+    shaw = [x for x in movie_search.json()["items"] if x["tmdb_id"] == 278]
+    assert len(shaw) == 1
+    assert shaw[0]["watched"] is True
+    assert shaw[0]["plays"] == 2
+    assert shaw[0]["progress_percent"] == 100.0
+    assert shaw[0]["watch_status"] == "completed"
+
+    movie_discover = await client.get(
+        "/api/v1/catalog/discover?media_type=movie&category=trending",
+        headers=headers,
+    )
+    assert movie_discover.status_code == 200
+    shaw_disc = [x for x in movie_discover.json()["items"] if x["tmdb_id"] == 278]
+    assert len(shaw_disc) == 1
+    assert shaw_disc[0]["watched"] is True
+    assert shaw_disc[0]["plays"] == 2
