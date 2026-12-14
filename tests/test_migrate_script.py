@@ -90,3 +90,102 @@ async def test_copy_database_and_truncate() -> None:
     finally:
         await src_engine.dispose()
         await tgt_engine.dispose()
+
+
+async def test_ensure_runtime_schema_skips_ddl_when_ready(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.database as db_mod
+
+    executed: list[str] = []
+
+    class _FakeConn:
+        async def execute(self, stmt, *_args, **_kwargs):
+            executed.append(str(stmt))
+
+            class _Res:
+                def scalar_one(self):
+                    return True
+
+            return _Res()
+
+    class _FakeCtx:
+        async def __aenter__(self):
+            return _FakeConn()
+
+        async def __aexit__(self, *_args):
+            return False
+
+    class _FakeDialect:
+        name = "postgresql"
+
+    class _FakeEngine:
+        dialect = _FakeDialect()
+
+        def connect(self):
+            return _FakeCtx()
+
+        def begin(self):
+            raise AssertionError("DDL transaction must not start when schema is ready")
+
+    monkeypatch.setattr(db_mod, "engine", _FakeEngine())
+    monkeypatch.setattr(db_mod, "_schema_ensured", False)
+
+    await db_mod.ensure_runtime_schema()
+    assert db_mod._schema_ensured is True
+    assert len(executed) == 1
+    assert "information_schema.columns" in executed[0]
+
+    # When schema is missing, acquire advisory lock then run DDL once
+    begin_statements: list[str] = []
+    ready_checks = 0
+
+    class _MissingEngine:
+        dialect = _FakeDialect()
+
+        def connect(self):
+            return _MissingCtx()
+
+        def begin(self):
+            return _BeginCtx()
+
+    class _MissingCtx:
+        async def __aenter__(self):
+            return _MissingConn(is_begin=False)
+
+        async def __aexit__(self, *_args):
+            return False
+
+    class _BeginCtx:
+        async def __aenter__(self):
+            return _MissingConn(is_begin=True)
+
+        async def __aexit__(self, *_args):
+            return False
+
+    class _MissingConn:
+        def __init__(self, *, is_begin: bool) -> None:
+            self.is_begin = is_begin
+
+        async def execute(self, stmt, *_args, **_kwargs):
+            nonlocal ready_checks
+            sql = str(stmt)
+            if self.is_begin:
+                begin_statements.append(sql)
+            if "information_schema.columns" in sql:
+                ready_checks += 1
+
+                class _FalseRes:
+                    def scalar_one(self):
+                        return False
+
+                return _FalseRes()
+            return None
+
+    monkeypatch.setattr(db_mod, "engine", _MissingEngine())
+    monkeypatch.setattr(db_mod, "_schema_ensured", False)
+    await db_mod.ensure_runtime_schema()
+    assert db_mod._schema_ensured is True
+    assert ready_checks == 2
+    assert "pg_advisory_xact_lock" in begin_statements[0]
+    assert len(begin_statements) == 2 + len(db_mod._DDL_STATEMENTS)

@@ -485,10 +485,10 @@ async def _fetch_discover_tmdb_raw(
         or category in ("top_rated", "upcoming")
     )
     if has_filters:
-        movie_genres, tv_genres = await get_genre_catalog(tmdb)
         genre_ids: list[int] = []
         kw_phrases: list[str] = []
         if genre:
+            movie_genres, tv_genres = await get_genre_catalog(tmdb)
             genre_ids, extra_kws = resolve_genre_for_media(
                 genre, media_type, movie_genres, tv_genres
             )
